@@ -3,6 +3,7 @@
 #include <QVector3D>
 #include <QOpenGLVertexArrayObject>
 #include <vector>
+#include <cstddef>
 #include <math.h>
 
 SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLBuffer::IndexBuffer) {
@@ -24,45 +25,50 @@ SWEFluid::~SWEFluid() {
 void SWEFluid::initGridGeometry() {
     QVector3D normal(0.0f, 1.0f, 0.0f); // Normal pointing upwards
 
-
     std::vector<GLushort> indices;
     vertexIndexMap = std::vector<std::vector<int>>(gridWidth, std::vector<int>(gridDepth, -1));
     int vertexCounter = 0;
 
-    for (int x = 0; x < gridWidth; ++x) {
-        for (int z = 0; z < gridDepth; ++z) {
+    // Reserve to avoid reallocations and to match row-major layout exactly:
+    // globalGridInfos[idx(x, z)] with idx(x, z) = z * gridWidth + x.
+    globalGridInfos.reserve(static_cast<size_t>(gridWidth) * gridDepth);
+
+    // Row-major iteration (z outer, x inner) so push_back order == idx(x, z).
+    for (int z = 0; z < gridDepth; ++z) {
+        for (int x = 0; x < gridWidth; ++x) {
             float terrainHeight = grid->getHeightAtPosition(x, z);
+
+            // Visible water vertex (only where terrain is below the base water level)
             if (terrainHeight <= BaseWaterHeight) {
                 VertexData vertex;
                 vertex.position = QVector3D(x, terrainHeight, z);
                 vertex.normal = normal;
-                vertex.waterHeight =  BaseWaterHeight - terrainHeight;
-                vertex.velocity = QVector2D(0, 0); // 2D velocity (vx, vz)
+                vertex.waterHeight = BaseWaterHeight - terrainHeight;
+                vertex.velocity = QVector2D(0, 0);
                 vertex.groundHeight = terrainHeight;
-                vertex.fluidHeight = vertex.waterHeight+ vertex.groundHeight;
+                vertex.fluidHeight = vertex.waterHeight + vertex.groundHeight;
                 vertex.texCoord = QVector2D(static_cast<float>(x) / gridWidth, static_cast<float>(z) / gridDepth);
-                vertex.isBorder = false;
-                if (x > 0 && grid->getHeightAtPosition(x - 1, z) > BaseWaterHeight) vertex.isBorder = true;
-                if (x < gridWidth - 1 && grid->getHeightAtPosition(x + 1, z) > BaseWaterHeight) vertex.isBorder = true;
-                if (z > 0 && grid->getHeightAtPosition(x, z - 1) > BaseWaterHeight) vertex.isBorder = true;
-                if (z < gridDepth - 1 && grid->getHeightAtPosition(x, z + 1) > BaseWaterHeight) vertex.isBorder = true;
+                vertex.isBorder = 0.0f;
+                if (x > 0               && grid->getHeightAtPosition(x - 1, z) > BaseWaterHeight) vertex.isBorder = 1.0f;
+                if (x < gridWidth - 1   && grid->getHeightAtPosition(x + 1, z) > BaseWaterHeight) vertex.isBorder = 1.0f;
+                if (z > 0               && grid->getHeightAtPosition(x, z - 1) > BaseWaterHeight) vertex.isBorder = 1.0f;
+                if (z < gridDepth - 1   && grid->getHeightAtPosition(x, z + 1) > BaseWaterHeight) vertex.isBorder = 1.0f;
 
                 vertices.push_back(vertex);
-
-
                 vertexIndexMap[x][z] = vertexCounter++;
             }
-                VertexData vertex;
-                vertex.normal = normal;
-                vertex.waterHeight =  BaseWaterHeight ;
-                vertex.velocity = QVector2D(0, 0); // 2D velocity (vx, vz)
-                vertex.groundHeight = 0;
-                vertex.isBorder=false;
-                vertex.fluidHeight = vertex.waterHeight+ vertex.groundHeight;
-                vertex.position = QVector3D(x, vertex.fluidHeight, z);
-                vertex.texCoord = QVector2D(static_cast<float>(x) / gridWidth, static_cast<float>(z) / gridDepth);
-                globalGridInfos.push_back(vertex);
 
+            // Full simulation cell (always pushed; used by the SWE step)
+            VertexData cell;
+            cell.normal = normal;
+            cell.waterHeight = BaseWaterHeight;
+            cell.velocity = QVector2D(0, 0);
+            cell.groundHeight = 0;
+            cell.isBorder = 0.0f;
+            cell.fluidHeight = cell.waterHeight + cell.groundHeight;
+            cell.position = QVector3D(x, cell.fluidHeight, z);
+            cell.texCoord = QVector2D(static_cast<float>(x) / gridWidth, static_cast<float>(z) / gridDepth);
+            globalGridInfos.push_back(cell);
         }
     }
 
@@ -105,63 +111,23 @@ void SWEFluid::drawGridGeometry(QOpenGLShaderProgram* program) {
     arrayBuf.bind();
     indexBuf.bind();
 
-    quintptr offset = 0;
+    // Use offsetof everywhere so the GPU layout cannot silently drift if VertexData changes.
+    auto bindAttr = [&](const char* name, int components, size_t off) {
+        int loc = program->attributeLocation(name);
+        if (loc < 0) return;
+        program->enableAttributeArray(loc);
+        program->setAttributeBuffer(loc, GL_FLOAT, static_cast<int>(off), components, sizeof(VertexData));
+    };
 
-    // Position attribute
-    int vertexLocation = program->attributeLocation("vertex");
-    program->enableAttributeArray(vertexLocation);
-    program->setAttributeBuffer(vertexLocation, GL_FLOAT, offset, 3, sizeof(VertexData));
+    bindAttr("vertex",       3, offsetof(VertexData, position));
+    bindAttr("normal",       3, offsetof(VertexData, normal));
+    bindAttr("texCoord",     2, offsetof(VertexData, texCoord));
+    bindAttr("waterHeight",  1, offsetof(VertexData, waterHeight));
+    bindAttr("velocity",     2, offsetof(VertexData, velocity));
+    bindAttr("groundHeight", 1, offsetof(VertexData, groundHeight));
+    bindAttr("fluidHeight",  1, offsetof(VertexData, fluidHeight));
+    bindAttr("isBorder",     1, offsetof(VertexData, isBorder));
 
-    offset += sizeof(QVector3D);
-
-    // Normal attribute
-    int normalLocation = program->attributeLocation("normal");
-    program->enableAttributeArray(normalLocation);
-    program->setAttributeBuffer(normalLocation, GL_FLOAT, offset, 3, sizeof(VertexData));
-
-    offset += sizeof(QVector3D);
-
-    // Texture coordinate attribute (if needed)
-    int texcoordLocation = program->attributeLocation("texCoord");
-    program->enableAttributeArray(texcoordLocation);
-    program->setAttributeBuffer(texcoordLocation, GL_FLOAT, offset, 2, sizeof(VertexData));
-
-    offset += sizeof(QVector2D);
-
-    // Water height attribute
-    int waterHeightLocation = program->attributeLocation("waterHeight");
-    program->enableAttributeArray(waterHeightLocation);
-    program->setAttributeBuffer(waterHeightLocation, GL_FLOAT, offset, 1, sizeof(VertexData));
-
-    offset += sizeof(float);
-
-    // Velocity attribute (2D velocity)
-    int velocityLocation = program->attributeLocation("velocity");
-    program->enableAttributeArray(velocityLocation);
-    program->setAttributeBuffer(velocityLocation, GL_FLOAT, offset, 2, sizeof(VertexData)); // 2D velocity (vx, vz)
-
-    offset += sizeof(QVector2D); // 2D velocity (vx, vz)
-
-    // Ground height attribute
-    int groundHeightLocation = program->attributeLocation("groundHeight");
-    program->enableAttributeArray(groundHeightLocation);
-    program->setAttributeBuffer(groundHeightLocation, GL_FLOAT, offset, 1, sizeof(VertexData));
-
-    offset += sizeof(float);
-
-    // Fluid height attribute
-    int fluidHeightLocation = program->attributeLocation("fluidHeight");
-    program->enableAttributeArray(fluidHeightLocation);
-    program->setAttributeBuffer(fluidHeightLocation, GL_FLOAT, offset, 1, sizeof(VertexData));
-
-    offset += sizeof(bool);
-
-    int isborderLocation = program->attributeLocation("isBorder");
-    program->enableAttributeArray(isborderLocation);
-    program->setAttributeBuffer(isborderLocation, GL_FLOAT, offset, 1, sizeof(VertexData));
-
-
-    // Draw the geometry
     glDrawElements(GL_TRIANGLES, indexBuf.size() / sizeof(GLushort), GL_UNSIGNED_SHORT, nullptr);
 
     arrayBuf.release();
@@ -196,6 +162,9 @@ void SWEFluid::ShallowWaterStep(float dt) {
     // Step 9: Update velocities
     Update_velocities(dt);
 
+    // Step 10: Apply current if enabled
+    ApplyCurrent(dt);
+
     // Update position based on fluid height
     for (auto& vertex : globalGridInfos) {
         vertex.position.setY(vertex.fluidHeight);
@@ -204,18 +173,18 @@ void SWEFluid::ShallowWaterStep(float dt) {
 
     computeNormal();
 
-    for (int x = 0; x < gridWidth; ++x) {
-        for (int z = 0; z < gridDepth; ++z) {
-            if( vertexIndexMap[x][z] != -1){
-                if(!vertices[vertexIndexMap[x][z]].isBorder){
-                vertices[vertexIndexMap[x][z]] =  globalGridInfos[x * gridDepth + z];
-                float groundHeight =  grid->getHeightAtPosition(x,z);
-                if(vertices[vertexIndexMap[x][z]].waterHeight <groundHeight){
-                        vertices[vertexIndexMap[x][z]].waterHeight = groundHeight;
-                        vertices[vertexIndexMap[x][z]].fluidHeight = groundHeight;
-                        vertices[vertexIndexMap[x][z]].position.setY(groundHeight+0.1f);
-                    }
-                }
+    for (int z = 0; z < gridDepth; ++z) {
+        for (int x = 0; x < gridWidth; ++x) {
+            const int vi = vertexIndexMap[x][z];
+            if (vi == -1) continue;
+            if (vertices[vi].isBorder != 0.0f) continue;
+
+            vertices[vi] = globalGridInfos[idx(x, z)];
+            const float groundHeight = grid->getHeightAtPosition(x, z);
+            if (vertices[vi].waterHeight < groundHeight) {
+                vertices[vi].waterHeight = groundHeight;
+                vertices[vi].fluidHeight = groundHeight;
+                vertices[vi].position.setY(groundHeight + 0.1f);
             }
         }
     }
@@ -223,58 +192,55 @@ void SWEFluid::ShallowWaterStep(float dt) {
 
 
 void SWEFluid::Advect(std::vector<VertexData>& deplacement, const std::vector<VertexData>& source, float dt) {
-    for (size_t j = 1; j < gridDepth-1; ++j) {
-        for (size_t i = 1; i < gridWidth-1; ++i) {
-            float x = i - dt * source[j * gridWidth + i].velocity.x();
-            float z = j - dt * source[j * gridWidth + i].velocity.y(); // Use 'z' for the z-axis velocity
+    for (int j = 1; j < gridDepth - 1; ++j) {
+        for (int i = 1; i < gridWidth - 1; ++i) {
+            const int c = idx(i, j);
+            float x = i - dt * source[c].velocity.x();
+            float z = j - dt * source[c].velocity.y();
 
-            // Interpolate and assign new values
-            deplacement[j * gridWidth + i].waterHeight = InterpolateWaterH(source, x, z); // Interpolate using 'z' for the z-axis
-            deplacement[j * gridWidth + i].velocity = InterpolateVelocity(source, x, z); // Interpolate velocity using 'z' for the z-axis
+            deplacement[c].waterHeight = InterpolateWaterH(source, x, z);
+            deplacement[c].velocity    = InterpolateVelocity(source, x, z);
         }
     }
 }
 
 void SWEFluid::Update_height(float dt) {
-    float div;
+    for (int j = 1; j < gridDepth - 1; ++j) {
+        for (int i = 1; i < gridWidth - 1; ++i) {
+            auto& vertex = globalGridInfos[idx(i, j)];
 
-    for (size_t j = 1; j < gridDepth - 1; ++j) {
-        for (size_t i = 1; i < gridWidth - 1; ++i) {
-            auto& vertex = globalGridInfos[j * gridWidth + i];
+            // Centered finite difference for divergence of velocity.
+            const float dVx = (globalGridInfos[idx(i + 1, j)].velocity.x()
+                             - globalGridInfos[idx(i - 1, j)].velocity.x()) / 2.0f;
+            const float dVz = (globalGridInfos[idx(i, j + 1)].velocity.y()
+                             - globalGridInfos[idx(i, j - 1)].velocity.y()) / 2.0f;
 
-            // Je fais valeur a gauche et a droite car meilleur résulat mais ça pourrait être valeur +1 et actuel
-
-            float dVx = (globalGridInfos[j * gridWidth + (i + 1)].velocity.x() - globalGridInfos[j * gridWidth + (i -1)].velocity.x()) / (2  /* * Dx */);
-            float dVz = (globalGridInfos[(j + 1) * gridWidth + i].velocity.y() - globalGridInfos[(j - 1) * gridWidth + i].velocity.y()) / (2 /*  * Dy */);
-
-            div = dt * (dVx + dVz);
-
-            // La nouvelle hauteur c'est l'ancienne hauteur moins la hauteur * le divergent
-            vertex.waterHeight =vertex.waterHeight - (  vertex.waterHeight * (div));
-
+            const float div = dt * (dVx + dVz);
+            vertex.waterHeight = vertex.waterHeight - (vertex.waterHeight * div);
         }
     }
 }
 
 void SWEFluid::Update_velocities(float dt) {
-    float dampingFactor = 1;
-    float xGrad;
-    float zGrad;
+    (void)dt; // Currently velocity update is an Euler step without dt scaling on the gradient.
+    const float dampingFactor = 1.0f;
 
-    for (size_t j = 0; j < gridDepth; ++j) {
-        for (size_t i = 0; i < gridWidth; ++i) {
-            auto& vertex = globalGridInfos[j * gridWidth + i];
+    for (int j = 0; j < gridDepth; ++j) {
+        for (int i = 0; i < gridWidth; ++i) {
+            auto& vertex = globalGridInfos[idx(i, j)];
 
-            size_t left = (i == 0) ? 0 : i - 1;
-            size_t right = (i == gridWidth - 1) ? i : i + 1;
-            size_t down = (j == 0) ? 0 : j - 1;
-            size_t up = (j == gridDepth - 1) ? j : j + 1;
+            const int left  = (i == 0)              ? 0          : i - 1;
+            const int right = (i == gridWidth - 1)  ? i          : i + 1;
+            const int down  = (j == 0)              ? 0          : j - 1;
+            const int up    = (j == gridDepth - 1)  ? j          : j + 1;
 
-            xGrad = (globalGridInfos[j * gridWidth + right].waterHeight - globalGridInfos[j * gridWidth + left].waterHeight) / (2 /* * Dx */);
-            zGrad = (globalGridInfos[up * gridWidth + i].waterHeight - globalGridInfos[down * gridWidth + i].waterHeight) / (2 /* * Dy */);
+            const float xGrad = (globalGridInfos[idx(right, j)].waterHeight
+                               - globalGridInfos[idx(left,  j)].waterHeight) / 2.0f;
+            const float zGrad = (globalGridInfos[idx(i, up)].waterHeight
+                               - globalGridInfos[idx(i, down)].waterHeight) / 2.0f;
 
-            vertex.velocity.setX((vertex.velocity.x() + (gravity * xGrad))*dampingFactor);
-            vertex.velocity.setY((vertex.velocity.y() + (gravity * zGrad))*dampingFactor);
+            vertex.velocity.setX((vertex.velocity.x() + (gravity * xGrad)) * dampingFactor);
+            vertex.velocity.setY((vertex.velocity.y() + (gravity * zGrad)) * dampingFactor);
         }
     }
 }
@@ -321,20 +287,15 @@ QVector2D SWEFluid::InterpolateVelocity(const std::vector<VertexData>& source, f
 
 
 void SWEFluid::computeNormal() {
-    for (int x = 1; x < gridWidth-1; ++x) {
-        for (int z =1; z < gridDepth-1; ++z) {
+    for (int z = 1; z < gridDepth - 1; ++z) {
+        for (int x = 1; x < gridWidth - 1; ++x) {
+            const float heightLeft  = getWaterHeight(x - 1, z);
+            const float heightRight = getWaterHeight(x + 1, z);
+            const float heightDown  = getWaterHeight(x,     z - 1);
+            const float heightUp    = getWaterHeight(x,     z + 1);
 
-            float heightLeft = getWaterHeight(x - 1, z);
-            float heightRight = getWaterHeight(x + 1, z);
-            float heightDown = getWaterHeight(x, z + 1);
-            float heightUp = getWaterHeight(x+1, z + 1);
-
-            QVector3D normal = calculateNormal(heightLeft, heightRight, heightDown, heightUp);
-
-            int index = z * gridWidth + x;
-            if (index >= 0 && index < globalGridInfos.size()) {
-                globalGridInfos[index].normal = normal;
-            }
+            globalGridInfos[idx(x, z)].normal =
+                calculateNormal(heightLeft, heightRight, heightDown, heightUp);
         }
     }
 }
@@ -354,34 +315,29 @@ void SWEFluid::updateVertexBuffer() {
     arrayBuf.release();
 }
 
-float  SWEFluid::getWaterHeight(float x, float z){
-    // Clamp x and z to within the grid boundaries
-    int gridX = std::max(1, std::min(static_cast<int>(round(x)), gridWidth - 1));
-    int gridZ = std::max(1, std::min(static_cast<int>(round(z)), gridDepth - 1));
+float SWEFluid::getWaterHeight(float x, float z) {
+    // Clamp the float inputs to a valid integer cell BEFORE using them as indices.
+    // The previous version indexed vertexIndexMap with raw floats, which crashed for
+    // any out-of-range query.
+    const int gridX = std::max(0, std::min(static_cast<int>(round(x)), gridWidth  - 1));
+    const int gridZ = std::max(0, std::min(static_cast<int>(round(z)), gridDepth - 1));
 
-    // Calculate the index in the globalGridInfos vector
-    int index = gridZ * gridWidth + gridX;
-    if(vertexIndexMap[x][z] != -1){
-
-        return globalGridInfos[index].waterHeight;
+    if (vertexIndexMap[gridX][gridZ] != -1) {
+        return globalGridInfos[idx(gridX, gridZ)].waterHeight;
     }
-    else{
-        return BaseWaterHeight;
-    }
-
+    return BaseWaterHeight;
 }
 
 
-QVector2D  SWEFluid::getWaterVelocity(float x, float z){
+QVector2D SWEFluid::getWaterVelocity(float x, float z) {
+    const int gridX = std::max(0, std::min(static_cast<int>(round(x)), gridWidth  - 1));
+    const int gridZ = std::max(0, std::min(static_cast<int>(round(z)), gridDepth - 1));
 
-    int gridX = std::max(1, std::min(static_cast<int>(round(x)), gridWidth - 1));
-    int gridZ = std::max(1, std::min(static_cast<int>(round(z)), gridDepth - 1));
-    if(vertexIndexMap[gridX][gridZ] != -1)
-    {
-        return vertices[vertexIndexMap[gridX][gridZ]].velocity;
-    }else{
-        return QVector2D();
+    const int vi = vertexIndexMap[gridX][gridZ];
+    if (vi != -1) {
+        return vertices[vi].velocity;
     }
+    return QVector2D();
 }
 
 
@@ -420,12 +376,140 @@ void SWEFluid::setSemiCircularWave(int centerX, int centerZ, double radius, doub
 
 
 void SWEFluid::setWaterHeightAt(int x, int z, double height) {
-    if (x >= 0 && x < gridWidth && z >= 0 && z < gridDepth) {
-        int index = z * gridWidth + x;
+    if (x < 0 || x >= gridWidth || z < 0 || z >= gridDepth) return;
 
-        globalGridInfos[index].waterHeight += height;
+    const int index = idx(x, z);
+    auto& cell = globalGridInfos[index];
 
-        globalGridInfos[index].position.setY(vertices[index].groundHeight + height);
+    cell.waterHeight += height;
+    cell.position.setY(cell.groundHeight + cell.waterHeight);
+
+    const int vertexIndex = vertexIndexMap[x][z];
+    if (vertexIndex != -1) {
+        vertices[vertexIndex].waterHeight = cell.waterHeight;
+        vertices[vertexIndex].fluidHeight = cell.groundHeight + cell.waterHeight;
+        vertices[vertexIndex].position.setY(vertices[vertexIndex].fluidHeight);
+    }
+}
+
+void SWEFluid::SetCurrentEnabled(bool enabled) {
+    currentEnabled = enabled;
+}
+
+void SWEFluid::SetCurrentBorder(Border border) {
+    currentBorder = border;
+}
+
+void SWEFluid::ApplyCurrent(float dt) {
+    if (!currentEnabled) return;
+
+    // Mettre à jour le timer
+    currentTimer += dt;
+
+    // Créer une impulsion toutes les 0.5s environ
+    if (currentTimer >= currentInterval) {
+        currentTimer = 0.0f;  // Reset timer
+
+        float totalWaterAdded = 0.0f;
+        float totalWaterRemoved = 0.0f;
+
+        // ÉTAPE 1 : Ajouter de l'eau au bord d'ENTRÉE (inlet)
+        for (int x = 0; x < gridWidth; ++x) {
+            for (int z = 0; z < gridDepth; ++z) {
+                bool onInlet = false;
+                QVector2D impulseVelocity(0, 0);
+
+                // Bord d'entrée selon la direction
+                switch (currentBorder) {
+                case Border::North:
+                    if (z <= 2) {
+                        onInlet = true;
+                        impulseVelocity = QVector2D(0, currentStrength);
+                    }
+                    break;
+                case Border::South:
+                    if (z >= gridDepth - 3) {
+                        onInlet = true;
+                        impulseVelocity = QVector2D(0, -currentStrength);
+                    }
+                    break;
+                case Border::East:
+                    if (x >= gridWidth - 3) {
+                        onInlet = true;
+                        impulseVelocity = QVector2D(-currentStrength, 0);
+                    }
+                    break;
+                case Border::West:
+                    if (x <= 2) {
+                        onInlet = true;
+                        impulseVelocity = QVector2D(currentStrength, 0);
+                    }
+                    break;
+                }
+
+                if (onInlet && grid->getHeightAtPosition(x, z) <= BaseWaterHeight) {
+                    const int index = idx(x, z);
+
+                    // Ajouter de l'eau à l'entrée
+                    float waterToAdd = currentStrength * 0.3f;
+                    globalGridInfos[index].waterHeight += waterToAdd;
+                    globalGridInfos[index].velocity += impulseVelocity * 1.5f;
+                    totalWaterAdded += waterToAdd;
+
+                    // Mettre à jour vertices
+                    const int vertexIndex = vertexIndexMap[x][z];
+                    if (vertexIndex != -1) {
+                        vertices[vertexIndex].waterHeight = globalGridInfos[index].waterHeight;
+                        vertices[vertexIndex].velocity = globalGridInfos[index].velocity;
+                        vertices[vertexIndex].fluidHeight = globalGridInfos[index].groundHeight + globalGridInfos[index].waterHeight;
+                        vertices[vertexIndex].position.setY(vertices[vertexIndex].fluidHeight);
+                    }
+                }
+            }
+        }
+
+        // ÉTAPE 2 : Retirer de l'eau au bord de SORTIE (outlet) pour conserver la masse
+        for (int x = 0; x < gridWidth; ++x) {
+            for (int z = 0; z < gridDepth; ++z) {
+                bool onOutlet = false;
+
+                // Bord de sortie (opposé à l'entrée)
+                switch (currentBorder) {
+                case Border::North:
+                    if (z >= gridDepth - 3) onOutlet = true;  // Sortie au sud
+                    break;
+                case Border::South:
+                    if (z <= 2) onOutlet = true;  // Sortie au nord
+                    break;
+                case Border::East:
+                    if (x <= 2) onOutlet = true;  // Sortie à l'ouest
+                    break;
+                case Border::West:
+                    if (x >= gridWidth - 3) onOutlet = true;  // Sortie à l'est
+                    break;
+                }
+
+                if (onOutlet && grid->getHeightAtPosition(x, z) <= BaseWaterHeight) {
+                    const int index = idx(x, z);
+
+                    // Retirer de l'eau à la sortie (même quantité qu'ajoutée)
+                    float waterToRemove = currentStrength * 0.3f;
+                    globalGridInfos[index].waterHeight = qMax(0.0f, globalGridInfos[index].waterHeight - waterToRemove);
+                    totalWaterRemoved += waterToRemove;
+
+                    // Mettre à jour vertices
+                    const int vertexIndex = vertexIndexMap[x][z];
+                    if (vertexIndex != -1) {
+                        vertices[vertexIndex].waterHeight = globalGridInfos[index].waterHeight;
+                        vertices[vertexIndex].fluidHeight = globalGridInfos[index].groundHeight + globalGridInfos[index].waterHeight;
+                        vertices[vertexIndex].position.setY(vertices[vertexIndex].fluidHeight);
+                    }
+                }
+            }
+        }
+
+        // Debug: vérifier conservation de masse (optionnel)
+        // qDebug() << "Water added:" << totalWaterAdded << "Water removed:" << totalWaterRemoved;
     }
 }
 

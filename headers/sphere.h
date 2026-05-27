@@ -35,7 +35,6 @@ private:
     QOpenGLBuffer arrayBuf;
     QOpenGLBuffer indexBuf; // Index buffer for triangles
 
-    QVector<GLuint> indices;
     float gravity = -9.81;
     float restitutionCoefficient = 2; // Adjust as needed for particle rebound
     GridGeometry* terrain;

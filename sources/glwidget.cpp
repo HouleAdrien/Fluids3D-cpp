@@ -112,20 +112,31 @@ QSize GLWidget::sizeHint() const
 
 void GLWidget::cleanup()
 {
+    if (m_simTimer) {
+        m_simTimer->stop();
+        // m_simTimer is parented to `this`, so Qt will delete it.
+    }
+
     makeCurrent();
-    waterFrameBuffers->cleanUp();
-    delete waterFrameBuffers;
-    delete swefluid;
-    delete m_program;
-    delete grid_program;
-    delete m_skyboxProgram;
-    delete m_sunProgram;
-    delete m_sphereProgram;
-    m_sphereProgram = 0;
-    m_skyboxProgram = 0;
-    m_sunProgram = 0;
-    m_program = 0;
-    grid_program = 0;
+
+    for (Sphere* s : spheres) delete s;
+    spheres.clear();
+
+    if (waterFrameBuffers) {
+        waterFrameBuffers->cleanUp();
+        delete waterFrameBuffers;
+        waterFrameBuffers = nullptr;
+    }
+    delete swefluid;          swefluid = nullptr;
+    delete grid;              grid = nullptr;
+    delete camera;            camera = nullptr;
+
+    delete m_program;         m_program = nullptr;
+    delete grid_program;      grid_program = nullptr;
+    delete m_skyboxProgram;   m_skyboxProgram = nullptr;
+    delete m_sunProgram;      m_sunProgram = nullptr;
+    delete m_sphereProgram;   m_sphereProgram = nullptr;
+
     doneCurrent();
 }
 
@@ -256,6 +267,13 @@ void GLWidget::initializeGL()
     waterFrameBuffers->initialize();
     m_model.setToIdentity();
 
+    // Drive simulation at a steady ~60 Hz, independent of the render pipeline.
+    // Previously updateSimulation() was called from inside RenderScene(), which
+    // ran physics 3x per frame (reflection + refraction + main) and self-scheduled
+    // unbounded repaints via update().
+    m_simTimer = new QTimer(this);
+    connect(m_simTimer, &QTimer::timeout, this, &GLWidget::updateSimulation);
+    m_simTimer->start(16);
 }
 
 void GLWidget::initializeSkybox()
@@ -327,30 +345,39 @@ void GLWidget::initializeSkybox()
 
 
 void GLWidget::paintGL() {
+    // GL context is current here; flush any pending CPU-side simulation state
+    // to the GPU exactly once per frame.
+    if (m_needsBufferUpload && swefluid) {
+        swefluid->updateVertexBuffer();
+        m_needsBufferUpload = false;
+    }
+    if (m_program) {
+        m_program->bind();
+        m_program->setUniformValue(timeLocation, time);
+        m_program->release();
+    }
 
     waterFrameBuffers->bindReflectionFrameBuffer();
     float distance = 2 * (camera->Position.y() - swefluid->BaseWaterHeight);
-    camera->Position = {camera->Position.x(),camera->Position.y() - distance,camera->Position.z()};
+    camera->Position = {camera->Position.x(), camera->Position.y() - distance, camera->Position.z()};
     camera->InvertPitch();
     m_view = camera->GetViewMatrix();
 
-    RenderScene(false,{0,1,0,-static_cast<float>(swefluid->BaseWaterHeight)});
+    RenderScene(false, {0, 1, 0, -static_cast<float>(swefluid->BaseWaterHeight)});
 
-    camera->Position = {camera->Position.x(),camera->Position.y() + distance,camera->Position.z()};
+    camera->Position = {camera->Position.x(), camera->Position.y() + distance, camera->Position.z()};
     camera->InvertPitch();
     m_view = camera->GetViewMatrix();
-
 
     waterFrameBuffers->bindRefractionFrameBuffer();
-    RenderScene(false,{0,-1,0,static_cast<float>(swefluid->BaseWaterHeight)});
+    RenderScene(false, {0, -1, 0, static_cast<float>(swefluid->BaseWaterHeight)});
 
     waterFrameBuffers->unbindCurrentFrameBuffer();
 
-
-    // 2. Render the main scene
+    // Main pass
     QSize viewportSize = this->size();
     glViewport(0, 0, viewportSize.width(), viewportSize.height());
-    RenderScene(true,{0,-1,0,10000});
+    RenderScene(true, {0, -1, 0, 10000});
 }
 
 
@@ -382,7 +409,6 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
 
         m_program->release();
     }
-    updateSimulation();
 
     //render grid
 
@@ -404,7 +430,7 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     QMatrix3x3 sphere_normal_matrix = m_model.normalMatrix();
     m_sphereProgram->setUniformValue(sphere_normal_matrix_loc, sphere_normal_matrix);
     m_sphereProgram->setUniformValue(sphere_plane_loc,clippingPlane);
-    updateSpheres(0.03f);
+    updateSpheres(getPhysicsDeltaTime());
     m_sphereProgram->release();
 
     glDepthMask(GL_FALSE); // Disable writing to the depth buffer
@@ -434,17 +460,20 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     glDrawArrays(GL_TRIANGLES, 0, sizeof(sunVertices) / (3 * sizeof(float))); // Using the size of sunVertices array
     sunVAO.release();
     m_sunProgram->release();
-
-    update();
-} 
+    // No update() here: repaints are scheduled by updateSimulation() (timer-driven).
+}
 
 
 void GLWidget::updateSpheres(float dt) {
-    for (Sphere* sphere : spheres) {
-        sphere->UpdateParticles(dt);
+    // Run several physics sub-steps per render scene call to match the old behavior,
+    // which was implicitly tied to paint frequency. The last UpdateParticles call
+    // performs the GPU buffer upload, so only the final iteration matters for rendering.
+    for (int s = 0; s < m_physicsSubSteps; ++s) {
+        for (Sphere* sphere : spheres) {
+            sphere->UpdateParticles(dt);
+        }
+        resolveSphereCollisions();
     }
-
-    resolveSphereCollisions();
 
     for (Sphere* sphere : spheres) {
         sphere->render(m_sphereProgram);
@@ -501,15 +530,19 @@ void GLWidget::resolveSphereCollisions() {
 
 
 void GLWidget::updateSimulation() {
+    // Timer slot: pure CPU work. The GL context is NOT current here, so we cannot
+    // touch GPU resources. paintGL() handles the vertex buffer upload and uniform
+    // updates the next time it runs.
+    if (!swefluid) return;
 
-    swefluid->ShallowWaterStep(0.0005f);
-    swefluid->updateVertexBuffer();
+    const float dt = getFluidDeltaTime();
+    for (int i = 0; i < m_physicsSubSteps; ++i) {
+        swefluid->ShallowWaterStep(dt);
+    }
+    time += getShaderDeltaTime();
+    m_needsBufferUpload = true;
 
-    time+= 0.1f;
-    m_program->bind();
-    m_program->setUniformValue(timeLocation, time);
-    m_program->release();
-    update(); // Request to redraw the widget
+    update(); // Schedule a repaint of the widget.
 }
 
 void GLWidget::resizeGL(int w, int h) {
@@ -615,15 +648,20 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
     }
 
     if (event->key() == Qt::Key_H) {
-        srand(time);
+        srand(::time(NULL));
 
         int numberOfCircles = 3;
         int borderThickness = 1;
 
+        // Utiliser des coordonnées relatives à la taille de la grille
+        int gridWidth = swefluid->gridWidth;
+        int gridDepth = swefluid->gridDepth;
+
         for (int i = 0; i < numberOfCircles; ++i) {
-             int centerX = rand() % 150+20;
-             int centerY = rand() % 150+20;
-             int diameter = 10;
+             // Générer des positions aléatoires dans 75% de la grille (pour éviter les bords)
+             int centerX = (rand() % (gridWidth * 3 / 4)) + (gridWidth / 8);
+             int centerY = (rand() % (gridDepth * 3 / 4)) + (gridDepth / 8);
+             int diameter = gridWidth / 20; // Diamètre proportionnel à la grille
              int radius = diameter / 2;
 
              for (int x = centerX - radius; x <= centerX + radius; ++x) {
@@ -632,20 +670,24 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
                     int dy = y - centerY;
                     int distanceSquared = dx * dx + dy * dy;
                     if (distanceSquared <= radius * radius && distanceSquared >= (radius - borderThickness) * (radius - borderThickness)) {
-                        swefluid->setWaterHeightAt(x, y, 15);  // Set height to 10
+                        swefluid->setWaterHeightAt(x, y, 15);
                     }
                 }
              }
         }
 
         swefluid->updateVertexBuffer();
-        //   update();
     }
 
     if (event->key() == Qt::Key_P) {
-        Sphere* newSphere = new Sphere(grid,{ float(100), 50, float(100)},0.5f,12,swefluid);
-        spheres.push_back(newSphere);
+        // Position relative au centre de la grille
+        int gridWidth = swefluid->gridWidth;
+        int gridDepth = swefluid->gridDepth;
+        float centerX = gridWidth / 2.0f;
+        float centerZ = gridDepth / 2.0f;
 
+        Sphere* newSphere = new Sphere(grid, {centerX, 50, centerZ}, 0.5f, 12, swefluid);
+        spheres.push_back(newSphere);
     }
 
     camera->ProcessKeyboard(event->key() ,1.0f);
@@ -655,29 +697,61 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
 }
 
 void GLWidget::ChangeTerrain(int index){
+    // Déterminer le type de terrain
+    switch (index) {
+    case 0: currentTerrainType = TerrainType::River; break;
+    case 1: currentTerrainType = TerrainType::Island; break;
+    case 2: currentTerrainType = TerrainType::Canal; break;
+    case 3: currentTerrainType = TerrainType::None; break;
+    default: currentTerrainType = TerrainType::River; break;
+    }
+
+    // Utiliser RebuildMesh pour reconstruire avec les paramètres actuels
+    RebuildMesh(currentResolutionWidth, currentResolutionDepth, currentGridSize);
+}
+
+void GLWidget::SetCurrentEnabled(bool enabled) {
+    if (swefluid) {
+        swefluid->SetCurrentEnabled(enabled);
+    }
+}
+
+void GLWidget::SetCurrentDirection(int direction) {
+    if (swefluid) {
+        Border border;
+        switch (direction) {
+        case 0: border = Border::North; break;
+        case 1: border = Border::South; break;
+        case 2: border = Border::East; break;
+        case 3: border = Border::West; break;
+        default: border = Border::North; break;
+        }
+        swefluid->SetCurrentBorder(border);
+    }
+}
+
+void GLWidget::SetSimulationSpeed(float speed) {
+    simulationSpeed = speed;
+}
+
+void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize) {
+    // Sauvegarder les nouveaux paramètres
+    currentResolutionWidth = resolutionWidth;
+    currentResolutionDepth = resolutionDepth;
+    currentGridSize = gridSize;
+
+    // Détruire les anciennes ressources
     foreach (Sphere*sphere, spheres) {
-        sphere->~Sphere();
+        delete sphere;
     }
     spheres.clear();
     delete swefluid;
     delete grid;
 
-    switch (index) {
-    case 0:
-        grid = new GridGeometry(200,200,TerrainType::River);
-        swefluid = new SWEFluid(grid,12);
-        break;
-    case 1:
-        grid = new GridGeometry(200,200,TerrainType::Island);
-        swefluid = new SWEFluid(grid,12);
-        break;
-    case 2:
-        grid = new GridGeometry(200,200,TerrainType::Canal);
-        swefluid = new SWEFluid(grid,12);
-        break;
-    case 3:
-        grid = new GridGeometry(200,200,TerrainType::None);
-        swefluid = new SWEFluid(grid,12);
-        break;
-    }
+    // CORRECTION : GridGeometry prend la RÉSOLUTION, pas la taille !
+    grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
+    swefluid = new SWEFluid(grid, 12);
+
+    // Forcer un rafraîchissement
+    update();
 }

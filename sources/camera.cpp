@@ -15,6 +15,7 @@ QMatrix4x4 Camera::GetViewMatrix() const {
 
 void Camera::ProcessKeyboard(int key, float deltaTime) {
     float velocity = MovementSpeed * deltaTime;
+    // Flèches directionnelles
     if (key == Qt::Key_Up)
         Position += Front * velocity;
     if (key == Qt::Key_Down)
@@ -22,6 +23,16 @@ void Camera::ProcessKeyboard(int key, float deltaTime) {
     if (key == Qt::Key_Left)
         Position -= Right * velocity;
     if (key == Qt::Key_Right)
+        Position += Right * velocity;
+
+    // Touches ZQSD (clavier AZERTY)
+    if (key == Qt::Key_Z)
+        Position += Front * velocity;
+    if (key == Qt::Key_S)
+        Position -= Front * velocity;
+    if (key == Qt::Key_Q)
+        Position -= Right * velocity;
+    if (key == Qt::Key_D)
         Position += Right * velocity;
 }
 
