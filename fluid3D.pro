@@ -16,3 +16,9 @@ greaterThan(QT_MAJOR_VERSION, 5) {
 } else {
     QT += widgets core gui opengl
 }
+
+LIBS += -lopengl32
+
+# Disable LTO to avoid liblto_plugin.dll errors with MinGW
+QMAKE_CXXFLAGS -= -fuse-linker-plugin
+QMAKE_LFLAGS -= -fuse-linker-plugin

@@ -7,6 +7,7 @@ in vec2 texCoord;
 in float waterHeight;    // Height of the water at the vertex, from your fluid motion computation
 in float groundHeight;
 in float adjacentheight;
+in vec2 velocity;        // Velocity of the water at this vertex
 
 out vec3 v_position;     // Passed to the fragment shader: position of the vertex
 out vec3 v_normal;       // Passed to the fragment shader: normal of the vertex after applying wave effect
@@ -16,6 +17,7 @@ out vec4 clipSpace;
 out vec2 f_texCoord;
 out vec3 toCameraVector;
 out float f_adjacentheight;
+out vec2 f_velocity;     // Pass velocity to fragment shader
 
 uniform vec3 cameraPos;
 uniform mat4 mvp_matrix;     // Model-View-Projection matrix
@@ -42,4 +44,5 @@ void main() {
 
     toCameraVector = cameraPos * worldPos.xyz;
     f_adjacentheight=adjacentheight;
+    f_velocity = velocity;
 }

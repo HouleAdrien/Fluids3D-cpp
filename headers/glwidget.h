@@ -32,6 +32,10 @@ public:
     QSize sizeHint() const override;
     void setFoV(float fov);
     void ChangeTerrain(int index);
+    void SetCurrentEnabled(bool enabled);
+    void SetCurrentDirection(int direction);
+    void SetSimulationSpeed(float speed);
+    void RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize);
 
 public slots:
     void cleanup();
@@ -110,6 +114,27 @@ private:
     QVector3D rayEnd;
 
     float time = 0;
+    float simulationSpeed = 1.0f;  // Vitesse de simulation (0.0 - 10.0)
+
+    QTimer* m_simTimer = nullptr;        // Drives updateSimulation() at a fixed cadence.
+    bool m_needsBufferUpload = false;    // Set by updateSimulation, consumed by paintGL.
+
+    // Sub-steps per physics tick. Compensates for the fact that physics used to be driven by
+    // the (uncapped) render loop. Effective rate: timer * subSteps for water, paint * 3 *
+    // subSteps for spheres (3 because RenderScene is called 3x per frame for FBO passes).
+    // Tune this up if motion feels slow; tune down if simulation explodes.
+    int m_physicsSubSteps = 8;
+
+    // Paramètres de résolution de la grille
+    int currentResolutionWidth = 200;
+    int currentResolutionDepth = 200;
+    int currentGridSize = 200;
+    TerrainType currentTerrainType = TerrainType::River;
+
+    // Système de temps central - TOUT PARFAITEMENT CALIBRÉ
+    float getFluidDeltaTime() const { return 0.0002f * simulationSpeed; }    // Vagues à vitesse réaliste
+    float getPhysicsDeltaTime() const { return 0.0002f * simulationSpeed; }  // Sphères MÊME vitesse que les vagues
+    float getShaderDeltaTime() const { return 0.05f * simulationSpeed; }     // Animations shader plus douces
 
 };
 
