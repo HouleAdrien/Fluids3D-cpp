@@ -3,13 +3,27 @@
 #include <QSurfaceFormat>
 #include <QCommandLineParser>
 #include <QCommandLineOption>
+#include <QFile>
+#include <QStyleFactory>
 
 #include "headers/glwidget.h"
 #include "headers/mainwindow.h"
 
+static void applyModernStyle(QApplication &app)
+{
+    app.setStyle(QStyleFactory::create("Fusion"));
+    QFile qssFile(":/styles/dark.qss");
+    if (qssFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        app.setStyleSheet(QString::fromUtf8(qssFile.readAll()));
+        qssFile.close();
+    }
+}
+
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+
+    applyModernStyle(app);
 
     QCoreApplication::setApplicationName("Qt OpenGL Fluids simulation using SWE");
     QCoreApplication::setOrganizationName("QtProject");

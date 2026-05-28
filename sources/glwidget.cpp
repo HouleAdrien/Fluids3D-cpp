@@ -357,6 +357,10 @@ void GLWidget::paintGL() {
         m_program->release();
     }
 
+    // Step sphere physics ONCE per visible frame. Doing it inside RenderScene would tick
+    // it three times (reflection + refraction + main), tripling gravity.
+    updateSpheresPhysics(getPhysicsDeltaTime());
+
     waterFrameBuffers->bindReflectionFrameBuffer();
     float distance = 2 * (camera->Position.y() - swefluid->BaseWaterHeight);
     camera->Position = {camera->Position.x(), camera->Position.y() - distance, camera->Position.z()};
@@ -430,7 +434,7 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     QMatrix3x3 sphere_normal_matrix = m_model.normalMatrix();
     m_sphereProgram->setUniformValue(sphere_normal_matrix_loc, sphere_normal_matrix);
     m_sphereProgram->setUniformValue(sphere_plane_loc,clippingPlane);
-    updateSpheres(getPhysicsDeltaTime());
+    renderSpheres();
     m_sphereProgram->release();
 
     glDepthMask(GL_FALSE); // Disable writing to the depth buffer
@@ -464,17 +468,16 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
 }
 
 
-void GLWidget::updateSpheres(float dt) {
-    // Run several physics sub-steps per render scene call to match the old behavior,
-    // which was implicitly tied to paint frequency. The last UpdateParticles call
-    // performs the GPU buffer upload, so only the final iteration matters for rendering.
-    for (int s = 0; s < m_physicsSubSteps; ++s) {
-        for (Sphere* sphere : spheres) {
-            sphere->UpdateParticles(dt);
-        }
-        resolveSphereCollisions();
+void GLWidget::updateSpheresPhysics(float dt) {
+    // Single physics step per visible frame. Called from paintGL() before the FBO passes,
+    // so the GL context is current (UpdateParticles uploads the sphere VBO at its end).
+    for (Sphere* sphere : spheres) {
+        sphere->UpdateParticles(dt);
     }
+    resolveSphereCollisions();
+}
 
+void GLWidget::renderSpheres() {
     for (Sphere* sphere : spheres) {
         sphere->render(m_sphereProgram);
     }
@@ -536,7 +539,7 @@ void GLWidget::updateSimulation() {
     if (!swefluid) return;
 
     const float dt = getFluidDeltaTime();
-    for (int i = 0; i < m_physicsSubSteps; ++i) {
+    for (int i = 0; i < m_swSubSteps; ++i) {
         swefluid->ShallowWaterStep(dt);
     }
     time += getShaderDeltaTime();

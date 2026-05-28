@@ -55,7 +55,8 @@ private:
     void setupVertexAttribs();
     void updateProjectionMatrix();
     void renderTestPoint(const QVector3D& point);
-    void updateSpheres(float dt);
+    void updateSpheresPhysics(float dt);   // CPU + GPU upload; called once per paintGL.
+    void renderSpheres();                  // Render-only; called by each RenderScene pass.
     void resolveSphereCollisions();
     void initializeSkybox();
     void RenderScene(bool withWater,QVector4D clippingPlane);
@@ -119,11 +120,11 @@ private:
     QTimer* m_simTimer = nullptr;        // Drives updateSimulation() at a fixed cadence.
     bool m_needsBufferUpload = false;    // Set by updateSimulation, consumed by paintGL.
 
-    // Sub-steps per physics tick. Compensates for the fact that physics used to be driven by
-    // the (uncapped) render loop. Effective rate: timer * subSteps for water, paint * 3 *
-    // subSteps for spheres (3 because RenderScene is called 3x per frame for FBO passes).
-    // Tune this up if motion feels slow; tune down if simulation explodes.
-    int m_physicsSubSteps = 8;
+    // SWE sub-steps per timer tick. Each ShallowWaterStep uses a small dt for stability (CFL),
+    // so we run several per visible frame to get a sensible total simulated time per real second.
+    // Tune up if wave motion feels slow; tune down if the surface explodes.
+    // (Sphere physics no longer uses this — it gets one step with real dt per paint.)
+    int m_swSubSteps = 8;
 
     // Paramètres de résolution de la grille
     int currentResolutionWidth = 200;
@@ -131,10 +132,14 @@ private:
     int currentGridSize = 200;
     TerrainType currentTerrainType = TerrainType::River;
 
-    // Système de temps central - TOUT PARFAITEMENT CALIBRÉ
-    float getFluidDeltaTime() const { return 0.0002f * simulationSpeed; }    // Vagues à vitesse réaliste
-    float getPhysicsDeltaTime() const { return 0.0002f * simulationSpeed; }  // Sphères MÊME vitesse que les vagues
-    float getShaderDeltaTime() const { return 0.05f * simulationSpeed; }     // Animations shader plus douces
+    // Time steps.
+    // - Fluid: small dt is needed for SWE stability (CFL). Compensated by sub-stepping in updateSimulation().
+    // - Physics (spheres): real-time dt per visible frame. With a 60 Hz paint cadence and correct
+    //   semi-implicit Euler, this gives real Earth gravity at simulationSpeed = 1.0.
+    // - Shader: arbitrary cosmetic time advance for the water surface dudv animation.
+    float getFluidDeltaTime() const   { return 0.0002f * simulationSpeed; }
+    float getPhysicsDeltaTime() const { return (1.0f / 60.0f) * simulationSpeed; }
+    float getShaderDeltaTime() const  { return 0.05f * simulationSpeed; }
 
 };
 
