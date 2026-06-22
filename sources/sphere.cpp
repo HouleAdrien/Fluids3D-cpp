@@ -76,15 +76,16 @@ void Sphere::UpdateParticles(float dt) {
     QVector3D& velocity = vertices[0].velocity;
     QVector3D& accumulatedForce = vertices[0].accumulatedForce;
 
-    // Calculate gravitational force
-    QVector3D gravityForce = QVector3D(0.0f, gravity, 0.0f);
-
-    // Update velocity and accumulated force based on gravity
-    accumulatedForce += gravityForce * dt;
-    velocity += accumulatedForce * dt;
-
-    // Calculate the new position
+    // Semi-implicit Euler. `gravity` is treated as an acceleration (m/s^2), not a force,
+    // so we don't divide by mass. The previous code double-integrated through a persistent
+    // `accumulatedForce` member, which made position scale with t^3 instead of t^2 and
+    // produced ~3 mm of fall per real second at the default tick rate.
+    velocity += QVector3D(0.0f, gravity, 0.0f) * dt;
     QVector3D newPosition = position + velocity * dt;
+
+    // accumulatedForce is no longer used as an integration state. Some helpers below still
+    // read/write it; those writes are harmless dead operations now.
+    (void)accumulatedForce;
 
     // Get ground and water heights
     float groundHeight = terrain->getHeightAtPosition(newPosition.x(), newPosition.z());

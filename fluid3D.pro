@@ -9,7 +9,8 @@ SOURCES = main.cpp \
 
 RESOURCES += \
     Images.qrc \
-    shaders.qrc
+    shaders.qrc \
+    styles.qrc
 
 greaterThan(QT_MAJOR_VERSION, 5) {
     QT += core gui opengl openglwidgets
