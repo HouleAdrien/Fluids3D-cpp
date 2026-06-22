@@ -12,5 +12,8 @@
         <file>sphere_fshader.glsl</file>
         <file>ray_fshader.glsl</file>
         <file>ray_vshader.glsl</file>
+        <file>advect.comp</file>
+        <file>update_height.comp</file>
+        <file>update_velocities.comp</file>
     </qresource>
 </RCC>

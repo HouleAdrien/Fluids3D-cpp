@@ -1,0 +1,34 @@
+#version 430
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly  buffer Hsrc { float hSrc[]; };
+layout(std430, binding=1) readonly  buffer Vsrc { vec2  vSrc[]; };
+layout(std430, binding=2) writeonly buffer Hdst { float hDst[]; };
+layout(std430, binding=3) writeonly buffer Vdst { vec2  vDst[]; };
+uniform int gridWidth, gridDepth; uniform float dt;
+int idx(int x,int z){ return z*gridWidth+x; }
+float interpH(float x,float z){
+    int x0=clamp(int(floor(x)),0,gridWidth-1), x1=clamp(x0+1,0,gridWidth-1);
+    int z0=clamp(int(floor(z)),0,gridDepth-1), z1=clamp(z0+1,0,gridDepth-1);
+    float fx=x-float(x0), fz=z-float(z0);
+    float r0=mix(hSrc[z0*gridWidth+x0],hSrc[z0*gridWidth+x1],fx);
+    float r1=mix(hSrc[z1*gridWidth+x0],hSrc[z1*gridWidth+x1],fx);
+    return mix(r0,r1,fz);
+}
+vec2 interpV(float x,float z){
+    int x0=clamp(int(floor(x)),0,gridWidth-1), x1=clamp(x0+1,0,gridWidth-1);
+    int z0=clamp(int(floor(z)),0,gridDepth-1), z1=clamp(z0+1,0,gridDepth-1);
+    float fx=x-float(x0), fz=z-float(z0);
+    vec2 r0=mix(vSrc[z0*gridWidth+x0],vSrc[z0*gridWidth+x1],fx);
+    vec2 r1=mix(vSrc[z1*gridWidth+x0],vSrc[z1*gridWidth+x1],fx);
+    return mix(r0,r1,fz);
+}
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1){ hDst[c]=hSrc[c]; vDst[c]=vSrc[c]; return; }
+    float x=float(i)-dt*vSrc[c].x, z=float(j)-dt*vSrc[c].y;
+    float newH=interpH(x,z); vec2 newV=interpV(x,z);
+    if(vSrc[c].x==0.0 && vSrc[c].y==0.0) newH=hSrc[c];
+    hDst[c]=newH; vDst[c]=newV;
+}

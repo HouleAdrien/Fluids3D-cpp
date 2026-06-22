@@ -88,7 +88,7 @@ GLWidget::GLWidget(QWidget *parent)
     format.setStencilBufferSize(8);
     format.setSamples(16);
     format.setAlphaBufferSize(8);
-    format.setVersion(4, 0);
+    format.setVersion(4, 3);   // 4.3 core pour les compute shaders
     format.setProfile(QSurfaceFormat::CoreProfile);
     QSurfaceFormat::setDefaultFormat(format);
     setFocusPolicy(Qt::StrongFocus);
@@ -146,6 +146,7 @@ void GLWidget::initializeGL()
     connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GLWidget::cleanup);
 
     initializeOpenGLFunctions();
+    m_renderVAO.create();   // shared VAO for the legacy (no-VAO) geometry draws
     glClearColor(0, 0, 0, m_transparent ? 0 : 1);
     glEnable(GL_CLIP_DISTANCE0);
     //FLUID
@@ -432,6 +433,7 @@ void GLWidget::paintGL() {
 
 void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    m_renderVAO.bind();   // core profile: a VAO must be bound for grid/fluid/sphere draws
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -578,15 +580,18 @@ void GLWidget::resolveSphereCollisions() {
 
 
 void GLWidget::updateSimulation() {
-    // Timer slot: pure CPU work. The GL context is NOT current here, so we cannot
-    // touch GPU resources. paintGL() handles the vertex buffer upload and uniform
-    // updates the next time it runs.
+    // Timer slot. The SWE step now runs on the GPU (compute shaders), which needs the
+    // widget's GL context to be current — the timer slot has none by default, so wrap
+    // the step in makeCurrent()/doneCurrent(). paintGL() still does the vertex upload.
     if (!swefluid) return;
 
+    makeCurrent();
     const float dt = getFluidDeltaTime();
     for (int i = 0; i < m_swSubSteps; ++i) {
         swefluid->ShallowWaterStep(dt);
     }
+    doneCurrent();
+
     time += getShaderDeltaTime();
     m_needsBufferUpload = true;
 
@@ -794,12 +799,16 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
         delete sphere;
     }
     spheres.clear();
+    // GL context must be current to free the old GL resources (VBOs + GPU compute
+    // buffers/programs in SWEFluid) and to build the new ones.
+    makeCurrent();
     delete swefluid;
     delete grid;
 
     // CORRECTION : GridGeometry prend la RÉSOLUTION, pas la taille !
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
     swefluid = new SWEFluid(grid, 18);
+    doneCurrent();
 
     // Forcer un rafraîchissement
     update();

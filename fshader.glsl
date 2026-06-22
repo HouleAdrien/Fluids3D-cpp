@@ -85,8 +85,8 @@ void main() {
     refractTexCoords += totalDistortion;
     refractTexCoords = clamp(refractTexCoords, 0.001, 0.999);
 
-    vec4 reflectColor = texture2D(reflectionTexture, reflectTexCoords);
-    vec4 refractColor = texture2D(refractionTexture, refractTexCoords);
+    vec4 reflectColor = texture(reflectionTexture, reflectTexCoords);
+    vec4 refractColor = texture(refractionTexture, refractTexCoords);
 
     vec3 viewVector = normalize(toCameraVector);
     float refractivefactor = dot(viewVector,vec3(0.0,1.0,0.0));

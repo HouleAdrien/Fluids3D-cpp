@@ -4,6 +4,7 @@
 #include <QOpenGLVertexArrayObject>
 #include <vector>
 #include <cstddef>
+#include <cstring>
 #include <math.h>
 
 SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLBuffer::IndexBuffer) {
@@ -12,6 +13,8 @@ SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLB
     gridDepth = grid->gridDepth;
     gridWidth = grid->gridWidth;
     BaseWaterHeight =_BaseWaterHeight;
+    // FLUIDS_CPU=1 force le chemin CPU (test de parite sans recompiler).
+    if (!qEnvironmentVariable("FLUIDS_CPU").isEmpty()) m_useGPU = false;
     arrayBuf.create();
     indexBuf.create();
 
@@ -21,6 +24,17 @@ SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLB
 SWEFluid::~SWEFluid() {
     arrayBuf.destroy();
     indexBuf.destroy();
+    // Free GPU compute resources. Caller (cleanup/RebuildMesh) makes the context current.
+    delete m_advectProg;
+    delete m_heightProg;
+    delete m_velProg;
+    if (m_gpuReady) {
+        if (QOpenGLContext* ctx = QOpenGLContext::currentContext()) {
+            QOpenGLExtraFunctions* ef = ctx->extraFunctions();
+            ef->glDeleteBuffers(2, m_hBuf);
+            ef->glDeleteBuffers(2, m_vBuf);
+        }
+    }
 }
 void SWEFluid::initGridGeometry() {
     QVector3D normal(0.0f, 1.0f, 0.0f); // Normal pointing upwards
@@ -138,33 +152,137 @@ void SWEFluid::drawGridGeometry(QOpenGLShaderProgram* program) {
     indexBuf.release();
 }
 
+void SWEFluid::initCompute() {
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int N = gridWidth * gridDepth;
+    auto makeProg = [](const char* path) {
+        auto* p = new QOpenGLShaderProgram();
+        if (!p->addShaderFromSourceFile(QOpenGLShader::Compute, path))
+            qWarning() << "Compute compile FAIL" << path << p->log();
+        if (!p->link()) qWarning() << "Compute link FAIL" << path << p->log();
+        return p;
+    };
+    m_advectProg = makeProg(":/advect.comp");
+    m_heightProg = makeProg(":/update_height.comp");
+    m_velProg    = makeProg(":/update_velocities.comp");
+    m_hCPU.resize(N); m_vCPU.resize(N * 2);
+    ef->glGenBuffers(2, m_hBuf); ef->glGenBuffers(2, m_vBuf);
+    for (int k = 0; k < 2; ++k) {
+        ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_hBuf[k]);
+        ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*sizeof(float),   nullptr, GL_DYNAMIC_DRAW);
+        ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_vBuf[k]);
+        ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*2*sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    }
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    m_src = 0; m_gpuReady = true;
+    qDebug() << "GPU compute pret. Cellules:" << N;
+}
+
+void SWEFluid::uploadFieldsToGPU() {
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int N = gridWidth * gridDepth;
+    for (int i = 0; i < N; ++i) {
+        m_hCPU[i]       = globalGridInfos[i].waterHeight;
+        m_vCPU[i*2+0]   = globalGridInfos[i].velocity.x();
+        m_vCPU[i*2+1]   = globalGridInfos[i].velocity.y();
+    }
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_hBuf[m_src]);
+    ef->glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, N*sizeof(float), m_hCPU.data());
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_vBuf[m_src]);
+    ef->glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, N*2*sizeof(float), m_vCPU.data());
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+}
+
+void SWEFluid::readFieldsFromGPU() {
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int N = gridWidth * gridDepth;
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_hBuf[m_src]);
+    void* ph = ef->glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, N*sizeof(float), GL_MAP_READ_BIT);
+    if (ph) { memcpy(m_hCPU.data(), ph, N*sizeof(float)); ef->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER); }
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_vBuf[m_src]);
+    void* pv = ef->glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, N*2*sizeof(float), GL_MAP_READ_BIT);
+    if (pv) { memcpy(m_vCPU.data(), pv, N*2*sizeof(float)); ef->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER); }
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    for (int i = 0; i < N; ++i) {
+        globalGridInfos[i].waterHeight = m_hCPU[i];
+        globalGridInfos[i].velocity    = QVector2D(m_vCPU[i*2+0], m_vCPU[i*2+1]);
+    }
+}
+
+void SWEFluid::shallowWaterStepGPU(float dt) {
+    if (!m_gpuReady) initCompute();
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
+    uploadFieldsToGPU();
+    const int dst = 1 - m_src;
+    // 1) ADVECT : src -> dst
+    m_advectProg->bind();
+    m_advectProg->setUniformValue("gridWidth", gridWidth);
+    m_advectProg->setUniformValue("gridDepth", gridDepth);
+    m_advectProg->setUniformValue("dt", dt);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_hBuf[dst]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vBuf[dst]);
+    ef->glDispatchCompute(gx, gy, 1);
+    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    m_src = dst;
+    // 2) UPDATE_HEIGHT (sur place)
+    m_heightProg->bind();
+    m_heightProg->setUniformValue("gridWidth", gridWidth);
+    m_heightProg->setUniformValue("gridDepth", gridDepth);
+    m_heightProg->setUniformValue("dt", dt);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    ef->glDispatchCompute(gx, gy, 1);
+    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    // 3) UPDATE_VELOCITIES (sur place)
+    m_velProg->bind();
+    m_velProg->setUniformValue("gridWidth", gridWidth);
+    m_velProg->setUniformValue("gridDepth", gridDepth);
+    m_velProg->setUniformValue("gravity", gravity);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    ef->glDispatchCompute(gx, gy, 1);
+    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    m_velProg->release();
+    readFieldsFromGPU();
+}
+
 void SWEFluid::ShallowWaterStep(float dt) {
 
-    std::vector<VertexData> tempVertices = globalGridInfos;
+    if (m_useGPU) {
+        // Chemin GPU : Advect + Update_height + Update_velocities en compute shaders.
+        shallowWaterStepGPU(dt);
+        for (auto& v : globalGridInfos) v.fluidHeight = v.waterHeight + v.groundHeight;
+    } else {
+        // Chemin CPU de reference (parite / repli si pas de compute).
+        std::vector<VertexData> tempVertices = globalGridInfos;
 
-    // Steps 1, 2, and 3: Advect for water height and velocities
-    Advect(tempVertices, globalGridInfos, dt);
+        // Steps 1, 2, and 3: Advect for water height and velocities
+        Advect(tempVertices, globalGridInfos, dt);
 
-    // Steps 4, 5, and 6: Update velocities and water height
-    for (size_t i = 0; i < globalGridInfos.size(); ++i) {
-        if (globalGridInfos[i].velocity.x() == 0 && globalGridInfos[i].velocity.y() == 0) {
-            // Maintain existing water height if velocity is zero
-            tempVertices[i].waterHeight = globalGridInfos[i].waterHeight;
+        // Steps 4, 5, and 6: Update velocities and water height
+        for (size_t i = 0; i < globalGridInfos.size(); ++i) {
+            if (globalGridInfos[i].velocity.x() == 0 && globalGridInfos[i].velocity.y() == 0) {
+                // Maintain existing water height if velocity is zero
+                tempVertices[i].waterHeight = globalGridInfos[i].waterHeight;
+            }
+            globalGridInfos[i].velocity = tempVertices[i].velocity;
+            globalGridInfos[i].waterHeight = tempVertices[i].waterHeight;
         }
-        globalGridInfos[i].velocity = tempVertices[i].velocity;
-        globalGridInfos[i].waterHeight = tempVertices[i].waterHeight;
+
+        // Step 7: Update height
+        Update_height(dt);
+
+        // Step 8: Calculate total fluid height
+        for (auto& vertex : globalGridInfos) {
+            vertex.fluidHeight = vertex.waterHeight + vertex.groundHeight;
+        }
+
+        // Step 9: Update velocities
+        Update_velocities(dt);
     }
-
-    // Step 7: Update height
-    Update_height(dt);
-
-    // Step 8: Calculate total fluid height
-    for (auto& vertex : globalGridInfos) {
-        vertex.fluidHeight = vertex.waterHeight + vertex.groundHeight;
-    }
-
-    // Step 9: Update velocities
-    Update_velocities(dt);
 
     // Step 10: Apply current if enabled
     ApplyCurrent(dt);

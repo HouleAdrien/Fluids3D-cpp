@@ -9,6 +9,9 @@
 #include "GridGeometry.h"
 #include <vector>
 #include <QElapsedTimer>
+#include <QOpenGLExtraFunctions>
+#include <QOpenGLContext>
+#include <QDebug>
 
 struct VertexData {
     QVector3D position; // Position of the vertex
@@ -73,6 +76,22 @@ private:
     std::vector<VertexData> globalGridInfos;
 
     float gravity=-9.81f;
+
+    // --- Calcul SWE sur GPU (compute shaders). m_useGPU = interrupteur CPU/GPU. ---
+    bool m_useGPU = true;          // false => ancien chemin CPU (debug/parite)
+    bool m_gpuReady = false;
+    QOpenGLShaderProgram* m_advectProg = nullptr;
+    QOpenGLShaderProgram* m_heightProg = nullptr;
+    QOpenGLShaderProgram* m_velProg    = nullptr;
+    GLuint m_hBuf[2] = {0,0};       // hauteur, ping-pong
+    GLuint m_vBuf[2] = {0,0};       // vitesse, ping-pong
+    int    m_src = 0;
+    std::vector<float> m_hCPU;
+    std::vector<float> m_vCPU;      // (x,z) -> 2 floats / cellule
+    void initCompute();
+    void uploadFieldsToGPU();
+    void readFieldsFromGPU();
+    void shallowWaterStepGPU(float dt);
 
     // Current settings - NOUVEAU SYSTÈME D'IMPULSIONS
     bool currentEnabled = false;

@@ -29,13 +29,13 @@ vec4 CalcTexColor() {
     float heightThreshold3 = maxHeight * 0.55;
 
     if (Height < heightThreshold1) {
-        TexColor = texture2D(gTextureHeight0, Tex);
+        TexColor = texture(gTextureHeight0, Tex);
     } else if (Height < heightThreshold2) {
-        TexColor = mix(texture2D(gTextureHeight0, Tex), texture2D(gTextureHeight1, Tex), (Height - heightThreshold1) / (heightThreshold2 - heightThreshold1));
+        TexColor = mix(texture(gTextureHeight0, Tex), texture(gTextureHeight1, Tex), (Height - heightThreshold1) / (heightThreshold2 - heightThreshold1));
     } else if (Height < heightThreshold3) {
-        TexColor = mix(texture2D(gTextureHeight1, Tex), texture2D(gTextureHeight2, Tex), (Height - heightThreshold2) / (heightThreshold3 - heightThreshold2));
+        TexColor = mix(texture(gTextureHeight1, Tex), texture(gTextureHeight2, Tex), (Height - heightThreshold2) / (heightThreshold3 - heightThreshold2));
     } else {
-        TexColor = texture2D(gTextureHeight3, Tex);
+        TexColor = texture(gTextureHeight3, Tex);
     }
 
     return TexColor;

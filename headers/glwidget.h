@@ -100,6 +100,11 @@ private:
     WaterFrameBuffers* waterFrameBuffers = nullptr;
 
 
+    // Core profile (4.3) requires a bound VAO for any draw. The grid/fluid/sphere
+    // draws use raw setAttributeBuffer without their own VAO, so we bind this shared
+    // one for them at the start of RenderScene. (skybox/sun have their own VAOs.)
+    QOpenGLVertexArrayObject m_renderVAO;
+
     QOpenGLVertexArrayObject sunVAO;
     QOpenGLBuffer sunVBO;
 
