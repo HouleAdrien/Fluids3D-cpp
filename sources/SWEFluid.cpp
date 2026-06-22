@@ -293,6 +293,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     m_velProg->setUniformValue("gravity", gravity);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);  // surface = h + ground
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     m_velProg->release();
@@ -454,10 +455,13 @@ void SWEFluid::Update_velocities(float dt) {
             const int down  = (j == 0)              ? 0          : j - 1;
             const int up    = (j == gridDepth - 1)  ? j          : j + 1;
 
-            const float xGrad = (globalGridInfos[idx(right, j)].waterHeight
-                               - globalGridInfos[idx(left,  j)].waterHeight) / 2.0f;
-            const float zGrad = (globalGridInfos[idx(i, up)].waterHeight
-                               - globalGridInfos[idx(i, down)].waterHeight) / 2.0f;
+            // Drive flow from the gradient of the free SURFACE (fluidHeight = water + ground),
+            // not the water column depth. On a sloped bottom a still sea has a flat surface but
+            // a sloped column, so using waterHeight here self-accelerates the sea from rest.
+            const float xGrad = (globalGridInfos[idx(right, j)].fluidHeight
+                               - globalGridInfos[idx(left,  j)].fluidHeight) / 2.0f;
+            const float zGrad = (globalGridInfos[idx(i, up)].fluidHeight
+                               - globalGridInfos[idx(i, down)].fluidHeight) / 2.0f;
 
             vertex.velocity.setX((vertex.velocity.x() + (gravity * xGrad)) * dampingFactor);
             vertex.velocity.setY((vertex.velocity.y() + (gravity * zGrad)) * dampingFactor);

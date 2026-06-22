@@ -2,15 +2,18 @@
 layout(local_size_x=16, local_size_y=16) in;
 layout(std430, binding=0) buffer Height   { float h[];   };
 layout(std430, binding=1) buffer Velocity { vec2  vel[]; };
+layout(std430, binding=2) readonly buffer Ground { float ground[]; };
 uniform int gridWidth, gridDepth; uniform float gravity;
 int idx(int x,int z){ return z*gridWidth+x; }
+float surf(int c){ return h[c]+ground[c]; }   // surface libre = colonne + fond
 void main(){
     int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
     if(i>=gridWidth||j>=gridDepth) return;
     int left=(i==0)?0:i-1, right=(i==gridWidth-1)?i:i+1;
     int down=(j==0)?0:j-1, up=(j==gridDepth-1)?j:j+1;
-    float xGrad=(h[idx(right,j)]-h[idx(left,j)])/2.0;
-    float zGrad=(h[idx(i,up)]-h[idx(i,down)])/2.0;
+    // gradient de la SURFACE libre (pas de la colonne d'eau) -> pas d'auto-acceleration au repos
+    float xGrad=(surf(idx(right,j))-surf(idx(left,j)))/2.0;
+    float zGrad=(surf(idx(i,up))-surf(idx(i,down)))/2.0;
     int c=idx(i,j); vec2 v=vel[c];
     v.x+=gravity*xGrad; v.y+=gravity*zGrad; vel[c]=v;
 }
