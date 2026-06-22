@@ -53,6 +53,7 @@ public:
     void SetCurrentEnabled(bool enabled);
     void SetCurrentBorder(Border border);
     void ApplyCurrent(float dt);
+    QString fieldStats();   // debug: surface min/max + vitesse max (depuis globalGridInfos)
 
     // Row-major linear index for the gridWidth x gridDepth field.
     // x in [0, gridWidth), z in [0, gridDepth). All physics arrays (globalGridInfos,
@@ -108,12 +109,16 @@ public:
     void syncFieldFromGPU();       // readback vers globalGridInfos (consommateurs CPU)
 private:
 
-    // Current settings - NOUVEAU SYSTÈME D'IMPULSIONS
+    // Wavemaker ("batteur") : le "courant" genere des vagues regulieres depuis le bord
+    // mer. currentBorder est auto-detecte sur le bord le plus profond ("directed by depth")
+    // mais reste pilotable par le combo UI.
     bool currentEnabled = false;
     Border currentBorder = Border::North;
-    float currentStrength = 8.0f;      // Amplitude de l'impulsion
-    float currentTimer = 0.0f;          // Timer pour les impulsions
-    float currentInterval = 0.5f;       // Intervalle entre impulsions (0.5s)
+    float m_wavePhase = 0.0f;          // avance d'un cran a chaque sous-pas
+    float m_wavePhaseSpeed = 0.03f;    // -> frequence des vagues (plus bas = vagues plus longues/espacees)
+    float m_waveAmplitude = 6.0f;      // amplitude de la surface libre, en m (knob)
+    int   m_waveInletDepth = 3;        // epaisseur de la bande generatrice (cellules)
+    Border detectOceanBorder() const;  // bord de plus faible elevation = la mer
 };
 
 #endif // SWEFLUID_H

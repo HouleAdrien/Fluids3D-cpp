@@ -53,17 +53,12 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     // ============================================================
     // Current group
     // ============================================================
-    QGroupBox *currentGroup = new QGroupBox(tr("Courant"));
+    QGroupBox *currentGroup = new QGroupBox(tr("Vagues"));
     QVBoxLayout *currentLayout = new QVBoxLayout(currentGroup);
     currentLayout->setSpacing(6);
 
-    currentLayout->addWidget(new QLabel(tr("Direction")));
-    dropdown2 = new QComboBox;
-    dropdown2->addItems(QStringList{"Nord", "Sud", "Est", "Ouest"});
-    currentLayout->addWidget(dropdown2);
-    connect(dropdown2, SIGNAL(currentIndexChanged(int)), this, SLOT(onSecondDropdownChanged(int)));
-
-    currentButton = new QPushButton(tr("Activer le courant"));
+    // Direction des vagues auto-detectee (bord mer le plus profond) -> pas de combo.
+    currentButton = new QPushButton(tr("Activer les vagues"));
     currentLayout->addSpacing(4);
     currentLayout->addWidget(currentButton);
     connect(currentButton, SIGNAL(clicked()), this, SLOT(onCurrentButtonClicked()));
@@ -155,9 +150,9 @@ void Window::onCurrentButtonClicked() {
     glWidget->SetCurrentEnabled(currentEnabled);
 
     if (currentEnabled) {
-        currentButton->setText(tr("Désactiver le courant"));
+        currentButton->setText(tr("Désactiver les vagues"));
     } else {
-        currentButton->setText(tr("Activer le courant"));
+        currentButton->setText(tr("Activer les vagues"));
     }
 }
 

@@ -284,7 +284,8 @@ void GLWidget::initializeGL()
     if (!m_captureDir.isEmpty() && !m_captureTimer) {
         QDir().mkpath(m_captureDir);
         // Vague deterministe au centre -> mouvement reproductible (test de parite CPU/GPU).
-        swefluid->setSemiCircularWave(swefluid->gridWidth / 2, swefluid->gridDepth / 2, 20.0, 25.0);
+        // Demontre le batteur : vagues regulieres entrant depuis la mer (bord auto-detecte).
+        swefluid->SetCurrentEnabled(true);
         swefluid->updateVertexBuffer();
         // Capture deterministe : on pilote la simu pas-a-pas dans runCaptureStep (nombre
         // de pas FIXE par image) au lieu du timer wall-clock, pour que CPU et GPU evoluent
@@ -312,7 +313,7 @@ void GLWidget::runCaptureStep() {
     // Avance la simu d'un nombre FIXE de pas avant chaque image (deterministe).
     // NB: au-dela de ~1000 pas cumules la SWE nue sur-raidit au rivage et explose
     //  (front mouille/sec) -> traite en Phase 3 (deferlement depth-limited).
-    const int kStepsPerShot = 50;
+    const int kStepsPerShot = 80;
     makeCurrent();
     const float dt = getFluidDeltaTime();
     for (int s = 0; s < kStepsPerShot; ++s)
@@ -329,7 +330,7 @@ void GLWidget::runCaptureStep() {
                           .arg(m_captureDir)
                           .arg(m_captureShot, 2, 10, QLatin1Char('0'));
     grabFramebuffer().save(f);
-    qDebug() << "[CAPTURE]" << f << "pose" << (m_captureShot % 5);
+    qDebug() << "[CAPTURE]" << f << "pose" << (m_captureShot % 5) << "|" << swefluid->fieldStats();
 
     if (++m_captureShot >= total) {
         m_captureTimer->stop();

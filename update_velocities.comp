@@ -4,16 +4,26 @@ layout(std430, binding=0) buffer Height   { float h[];   };
 layout(std430, binding=1) buffer Velocity { vec2  vel[]; };
 layout(std430, binding=2) readonly buffer Ground { float ground[]; };
 uniform int gridWidth, gridDepth; uniform float gravity;
+const float WET_EPS = 1e-3;
 int idx(int x,int z){ return z*gridWidth+x; }
 float surf(int c){ return h[c]+ground[c]; }   // surface libre = colonne + fond
 void main(){
     int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
     if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    // Wet/dry : une cellule seche ne porte pas d'ecoulement (et son "surface" = fond eleve
+    // ferait deferler le rivage tout seul). On l'annule.
+    if(h[c] <= WET_EPS){ vel[c]=vec2(0.0); return; }
     int left=(i==0)?0:i-1, right=(i==gridWidth-1)?i:i+1;
     int down=(j==0)?0:j-1, up=(j==gridDepth-1)?j:j+1;
-    // gradient de la SURFACE libre (pas de la colonne d'eau) -> pas d'auto-acceleration au repos
-    float xGrad=(surf(idx(right,j))-surf(idx(left,j)))/2.0;
-    float zGrad=(surf(idx(i,up))-surf(idx(i,down)))/2.0;
-    int c=idx(i,j); vec2 v=vel[c];
+    // gradient de la SURFACE libre ; un voisin sec ne contribue pas (mur au trait de cote).
+    float surfC=surf(c);
+    float sR = (h[idx(right,j)]>WET_EPS)? surf(idx(right,j)) : surfC;
+    float sL = (h[idx(left ,j)]>WET_EPS)? surf(idx(left ,j)) : surfC;
+    float sU = (h[idx(i,up)]  >WET_EPS)? surf(idx(i,up))   : surfC;
+    float sD = (h[idx(i,down)]>WET_EPS)? surf(idx(i,down)) : surfC;
+    float xGrad=(sR-sL)/2.0;
+    float zGrad=(sU-sD)/2.0;
+    vec2 v=vel[c];
     v.x+=gravity*xGrad; v.y+=gravity*zGrad; vel[c]=v;
 }

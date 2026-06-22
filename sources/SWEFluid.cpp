@@ -136,6 +136,9 @@ void SWEFluid::initGridGeometry() {
 
     indexBuf.bind();
     indexBuf.allocate(indices.data(), static_cast<int>(indices.size()) * sizeof(GLushort));
+
+    // Wavemaker entre par defaut depuis la mer (bord le plus profond). Le combo UI peut changer.
+    currentBorder = detectOceanBorder();
 }
 
 
@@ -446,9 +449,14 @@ void SWEFluid::Update_velocities(float dt) {
     (void)dt; // Currently velocity update is an Euler step without dt scaling on the gradient.
     const float dampingFactor = 1.0f;
 
+    const float wetEps = 1e-3f;
     for (int j = 0; j < gridDepth; ++j) {
         for (int i = 0; i < gridWidth; ++i) {
             auto& vertex = globalGridInfos[idx(i, j)];
+
+            // Wet/dry: a dry cell carries no flow. Skipping it also stops the coastline
+            // from self-accelerating (a dry land cell's "surface" is its high ground).
+            if (vertex.waterHeight <= wetEps) { vertex.velocity = QVector2D(0, 0); continue; }
 
             const int left  = (i == 0)              ? 0          : i - 1;
             const int right = (i == gridWidth - 1)  ? i          : i + 1;
@@ -456,12 +464,15 @@ void SWEFluid::Update_velocities(float dt) {
             const int up    = (j == gridDepth - 1)  ? j          : j + 1;
 
             // Drive flow from the gradient of the free SURFACE (fluidHeight = water + ground),
-            // not the water column depth. On a sloped bottom a still sea has a flat surface but
-            // a sloped column, so using waterHeight here self-accelerates the sea from rest.
-            const float xGrad = (globalGridInfos[idx(right, j)].fluidHeight
-                               - globalGridInfos[idx(left,  j)].fluidHeight) / 2.0f;
-            const float zGrad = (globalGridInfos[idx(i, up)].fluidHeight
-                               - globalGridInfos[idx(i, down)].fluidHeight) / 2.0f;
+            // not the water column depth. A dry neighbour contributes no gradient (acts as a
+            // wall at the waterline) so water is not pulled up onto / off the dry shore.
+            const float surfC = vertex.fluidHeight;
+            auto surfN = [&](int c) {
+                const VertexData& n = globalGridInfos[c];
+                return (n.waterHeight > wetEps) ? n.fluidHeight : surfC;
+            };
+            const float xGrad = (surfN(idx(right, j)) - surfN(idx(left, j))) / 2.0f;
+            const float zGrad = (surfN(idx(i, up))    - surfN(idx(i, down))) / 2.0f;
 
             vertex.velocity.setX((vertex.velocity.x() + (gravity * xGrad)) * dampingFactor);
             vertex.velocity.setY((vertex.velocity.y() + (gravity * zGrad)) * dampingFactor);
@@ -626,116 +637,68 @@ void SWEFluid::SetCurrentBorder(Border border) {
     currentBorder = border;
 }
 
-void SWEFluid::ApplyCurrent(float dt) {
-    if (!currentEnabled) return;
 
-    // Mettre à jour le timer
-    currentTimer += dt;
-
-    // Créer une impulsion toutes les 0.5s environ
-    if (currentTimer >= currentInterval) {
-        currentTimer = 0.0f;  // Reset timer
-
-        float totalWaterAdded = 0.0f;
-        float totalWaterRemoved = 0.0f;
-
-        // ÉTAPE 1 : Ajouter de l'eau au bord d'ENTRÉE (inlet)
-        for (int x = 0; x < gridWidth; ++x) {
-            for (int z = 0; z < gridDepth; ++z) {
-                bool onInlet = false;
-                QVector2D impulseVelocity(0, 0);
-
-                // Bord d'entrée selon la direction
-                switch (currentBorder) {
-                case Border::North:
-                    if (z <= 2) {
-                        onInlet = true;
-                        impulseVelocity = QVector2D(0, currentStrength);
-                    }
-                    break;
-                case Border::South:
-                    if (z >= gridDepth - 3) {
-                        onInlet = true;
-                        impulseVelocity = QVector2D(0, -currentStrength);
-                    }
-                    break;
-                case Border::East:
-                    if (x >= gridWidth - 3) {
-                        onInlet = true;
-                        impulseVelocity = QVector2D(-currentStrength, 0);
-                    }
-                    break;
-                case Border::West:
-                    if (x <= 2) {
-                        onInlet = true;
-                        impulseVelocity = QVector2D(currentStrength, 0);
-                    }
-                    break;
-                }
-
-                if (onInlet && grid->getHeightAtPosition(x, z) <= BaseWaterHeight) {
-                    const int index = idx(x, z);
-
-                    // Ajouter de l'eau à l'entrée
-                    float waterToAdd = currentStrength * 0.3f;
-                    globalGridInfos[index].waterHeight += waterToAdd;
-                    globalGridInfos[index].velocity += impulseVelocity * 1.5f;
-                    totalWaterAdded += waterToAdd;
-
-                    // Mettre à jour vertices
-                    const int vertexIndex = vertexIndexMap[x][z];
-                    if (vertexIndex != -1) {
-                        vertices[vertexIndex].waterHeight = globalGridInfos[index].waterHeight;
-                        vertices[vertexIndex].velocity = globalGridInfos[index].velocity;
-                        vertices[vertexIndex].fluidHeight = globalGridInfos[index].groundHeight + globalGridInfos[index].waterHeight;
-                        vertices[vertexIndex].position.setY(vertices[vertexIndex].fluidHeight);
-                    }
-                }
-            }
-        }
-
-        // ÉTAPE 2 : Retirer de l'eau au bord de SORTIE (outlet) pour conserver la masse
-        for (int x = 0; x < gridWidth; ++x) {
-            for (int z = 0; z < gridDepth; ++z) {
-                bool onOutlet = false;
-
-                // Bord de sortie (opposé à l'entrée)
-                switch (currentBorder) {
-                case Border::North:
-                    if (z >= gridDepth - 3) onOutlet = true;  // Sortie au sud
-                    break;
-                case Border::South:
-                    if (z <= 2) onOutlet = true;  // Sortie au nord
-                    break;
-                case Border::East:
-                    if (x <= 2) onOutlet = true;  // Sortie à l'ouest
-                    break;
-                case Border::West:
-                    if (x >= gridWidth - 3) onOutlet = true;  // Sortie à l'est
-                    break;
-                }
-
-                if (onOutlet && grid->getHeightAtPosition(x, z) <= BaseWaterHeight) {
-                    const int index = idx(x, z);
-
-                    // Retirer de l'eau à la sortie (même quantité qu'ajoutée)
-                    float waterToRemove = currentStrength * 0.3f;
-                    globalGridInfos[index].waterHeight = qMax(0.0f, globalGridInfos[index].waterHeight - waterToRemove);
-                    totalWaterRemoved += waterToRemove;
-
-                    // Mettre à jour vertices
-                    const int vertexIndex = vertexIndexMap[x][z];
-                    if (vertexIndex != -1) {
-                        vertices[vertexIndex].waterHeight = globalGridInfos[index].waterHeight;
-                        vertices[vertexIndex].fluidHeight = globalGridInfos[index].groundHeight + globalGridInfos[index].waterHeight;
-                        vertices[vertexIndex].position.setY(vertices[vertexIndex].fluidHeight);
-                    }
-                }
-            }
-        }
-
-        // Debug: vérifier conservation de masse (optionnel)
-        // qDebug() << "Water added:" << totalWaterAdded << "Water removed:" << totalWaterRemoved;
+// Bord de plus faible elevation moyenne = la mer (sens "directed by depth").
+Border SWEFluid::detectOceanBorder() const {
+    double n = 0, s = 0, w = 0, e = 0;
+    for (int x = 0; x < gridWidth; ++x) {
+        n += globalGridInfos[idx(x, 0)].groundHeight;
+        s += globalGridInfos[idx(x, gridDepth - 1)].groundHeight;
     }
+    for (int z = 0; z < gridDepth; ++z) {
+        w += globalGridInfos[idx(0, z)].groundHeight;
+        e += globalGridInfos[idx(gridWidth - 1, z)].groundHeight;
+    }
+    double best = n; Border b = Border::North;
+    if (s < best) { best = s; b = Border::South; }
+    if (w < best) { best = w; b = Border::West;  }
+    if (e < best) { best = e; b = Border::East;  }
+    return b;
 }
 
+// "Batteur" : impose une surface libre sinusoidale sur une bande du bord mer, ce qui
+// lance des vagues regulieres vers le rivage. Mass-neutre (sin de moyenne nulle) -> rien
+// ne s'accumule. Pilote par le bouton "Courant" + le combo de direction.
+void SWEFluid::ApplyCurrent(float dt) {
+    if (!currentEnabled) return;
+    (void)dt;  // la phase avance par sous-pas, pas en temps reel (dt minuscule ici)
+    m_wavePhase += m_wavePhaseSpeed;
+    const float eta        = m_waveAmplitude * std::sin(m_wavePhase);
+    const float surfTarget = BaseWaterHeight + eta;
+
+    // Impose la surface (Dirichlet) + une vitesse entrante douce (theorie lineaire
+    // u ~ sqrt(g/h) * eta) pour orienter la vague vers l'interieur.
+    auto drive = [&](int x, int z, QVector2D dir) {
+        if (grid->getHeightAtPosition(x, z) > BaseWaterHeight) return;  // pas sur la terre
+        auto& cell = globalGridInfos[idx(x, z)];
+        const float newWater = std::max(0.0f, surfTarget - cell.groundHeight);
+        cell.waterHeight = newWater;
+        cell.fluidHeight = newWater + cell.groundHeight;
+        const float depth = std::max(1.0f, newWater);
+        cell.velocity = dir * (std::sqrt(std::abs(gravity) / depth) * eta);
+    };
+
+    const int d = m_waveInletDepth;
+    switch (currentBorder) {
+    case Border::North: for (int z=0; z<d; ++z) for (int x=0; x<gridWidth; ++x) drive(x, z,             QVector2D(0,  1)); break;
+    case Border::South: for (int z=0; z<d; ++z) for (int x=0; x<gridWidth; ++x) drive(x, gridDepth-1-z, QVector2D(0, -1)); break;
+    case Border::West:  for (int x=0; x<d; ++x) for (int z=0; z<gridDepth; ++z) drive(x, z,             QVector2D( 1, 0)); break;
+    case Border::East:  for (int x=0; x<d; ++x) for (int z=0; z<gridDepth; ++z) drive(gridWidth-1-x, z, QVector2D(-1, 0)); break;
+    }
+    // ponytail: in GPU mode the caller syncs/re-uploads each substep when waves are on; a
+    // dedicated wavemaker.comp writing just the inlet strip would avoid that round-trip.
+    m_fieldDirty = true;
+}
+
+QString SWEFluid::fieldStats() {
+    syncFieldFromGPU();   // refleter le GPU (no-op en mode CPU)
+    float sMin = 1e9f, sMax = -1e9f, vMax = 0.0f;
+    for (const auto& c : globalGridInfos) {
+        if (c.waterHeight <= 1e-3f) continue;   // ignorer les cellules seches
+        sMin = std::min(sMin, c.fluidHeight);
+        sMax = std::max(sMax, c.fluidHeight);
+        vMax = std::max(vMax, c.velocity.length());
+    }
+    return QString("surf[%1..%2] dev=%3 vmax=%4")
+        .arg(sMin, 0, 'f', 2).arg(sMax, 0, 'f', 2).arg(sMax - sMin, 0, 'f', 2).arg(vMax, 0, 'f', 2);
+}
