@@ -16,7 +16,8 @@ enum class TerrainType {
     River,
     Island,
     Canal,
-    None
+    None,
+    Beach
 };
 
 

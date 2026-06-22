@@ -43,7 +43,8 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
 
     sceneLayout->addWidget(new QLabel(tr("Type de terrain")));
     dropdown1 = new QComboBox;
-    dropdown1->addItems(QStringList{"Rivière", "Îles", "Canaux", "Pas de terrain"});
+    dropdown1->addItems(QStringList{"Rivière", "Îles", "Canaux", "Pas de terrain", "Plage"});
+    dropdown1->setCurrentIndex(4);  // Plage par defaut (scene plage GEBCO)
     sceneLayout->addWidget(dropdown1);
     connect(dropdown1, SIGNAL(currentIndexChanged(int)), this, SLOT(onFirstDropdownChanged(int)));
 

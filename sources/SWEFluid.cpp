@@ -58,12 +58,16 @@ void SWEFluid::initGridGeometry() {
                 vertexIndexMap[x][z] = vertexCounter++;
             }
 
-            // Full simulation cell (always pushed; used by the SWE step)
+            // Full simulation cell (always pushed; used by the SWE step).
+            // Bathymetry is injected into groundHeight so fluidHeight = h + ground
+            // reflects the real sea floor (prerequisite for shoaling/breaking).
+            // waterHeight is the water column depth: still sea => flat surface at
+            // BaseWaterHeight, so h = BaseWaterHeight - ground (0 where land emerges).
             VertexData cell;
             cell.normal = normal;
-            cell.waterHeight = BaseWaterHeight;
+            cell.groundHeight = terrainHeight;
+            cell.waterHeight = std::max(0.0f, static_cast<float>(BaseWaterHeight) - terrainHeight);
             cell.velocity = QVector2D(0, 0);
-            cell.groundHeight = 0;
             cell.isBorder = 0.0f;
             cell.fluidHeight = cell.waterHeight + cell.groundHeight;
             cell.position = QVector3D(x, cell.fluidHeight, z);
@@ -180,9 +184,12 @@ void SWEFluid::ShallowWaterStep(float dt) {
             if (vertices[vi].isBorder != 0.0f) continue;
 
             vertices[vi] = globalGridInfos[idx(x, z)];
-            const float groundHeight = grid->getHeightAtPosition(x, z);
-            if (vertices[vi].waterHeight < groundHeight) {
-                vertices[vi].waterHeight = groundHeight;
+            // Keep the water surface from sinking through the sea floor: the SWE step
+            // can momentarily drive the column depth negative. Clamp the surface to the
+            // ground (groundHeight now carries the real bathymetry).
+            const float groundHeight = vertices[vi].groundHeight;
+            if (vertices[vi].fluidHeight < groundHeight) {
+                vertices[vi].waterHeight = 0.0f;
                 vertices[vi].fluidHeight = groundHeight;
                 vertices[vi].position.setY(groundHeight + 0.1f);
             }

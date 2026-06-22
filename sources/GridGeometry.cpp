@@ -41,6 +41,16 @@ GridGeometry::GridGeometry(int _gridWidth,int _gridDepth,TerrainType terrainType
         }
         break;
     }
+    case TerrainType::Beach:{
+        QImage image5(":/Images/beach_heightmap.png");
+
+        if(image5.isNull()){
+            qWarning() << "No image found for beach heightmap.";
+        }else{
+            setHeightMap(image5);
+        }
+        break;
+    }
     case TerrainType::None:
         QImage image4(":/Images/black.jpg");
 

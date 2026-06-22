@@ -117,6 +117,14 @@ private:
     float time = 0;
     float simulationSpeed = 1.0f;  // Vitesse de simulation (0.0 - 10.0)
 
+    // --- Mode capture (active par la var d'env FLUIDS_CAPTURE_DIR) ---
+    // Pose la camera sur plusieurs angles, sauve un PNG par tick, puis quitte l'app.
+    // Sert a inspecter la scene sans souris (ex: comparer parite CPU vs GPU).
+    QTimer* m_captureTimer = nullptr;
+    QString m_captureDir;
+    int m_captureShot = 0;
+    void runCaptureStep();
+
     QTimer* m_simTimer = nullptr;        // Drives updateSimulation() at a fixed cadence.
     bool m_needsBufferUpload = false;    // Set by updateSimulation, consumed by paintGL.
 
@@ -130,7 +138,7 @@ private:
     int currentResolutionWidth = 200;
     int currentResolutionDepth = 200;
     int currentGridSize = 200;
-    TerrainType currentTerrainType = TerrainType::River;
+    TerrainType currentTerrainType = TerrainType::Beach;
 
     // Time steps.
     // - Fluid: small dt is needed for SWE stability (CFL). Compensated by sub-stepping in updateSimulation().

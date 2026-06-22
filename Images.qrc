@@ -17,5 +17,6 @@
         <file>Images/normalMap.png</file>
         <file>Images/black.jpg</file>
         <file>Images/sand.jpg</file>
+        <file>Images/beach_heightmap.png</file>
     </qresource>
 </RCC>

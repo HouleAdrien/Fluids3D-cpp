@@ -8,6 +8,7 @@
 #include <QPainter>
 #include <QApplication>
 #include <QScreen>
+#include <QDir>
 
 float skyboxVertices[] = {
     // Positions
@@ -220,9 +221,9 @@ void GLWidget::initializeGL()
 
     grid_program->release();
 
-    grid = new GridGeometry(200,200,TerrainType::River);
+    grid = new GridGeometry(200,200,TerrainType::Beach);
 
-    swefluid = new SWEFluid(grid,12);
+    swefluid = new SWEFluid(grid,18);
 
     camera= new Camera({100,20,100});
     m_view =  camera->GetViewMatrix();
@@ -274,6 +275,50 @@ void GLWidget::initializeGL()
     m_simTimer = new QTimer(this);
     connect(m_simTimer, &QTimer::timeout, this, &GLWidget::updateSimulation);
     m_simTimer->start(16);
+
+    // Mode capture : pilote par la var d'env FLUIDS_CAPTURE_DIR (voir capture.ps1).
+    // !m_captureTimer : initializeGL() peut etre rappele si le contexte GL est recree
+    // au premier affichage -> on n'arme la capture (et la vague) qu'une seule fois.
+    m_captureDir = qEnvironmentVariable("FLUIDS_CAPTURE_DIR");
+    if (!m_captureDir.isEmpty() && !m_captureTimer) {
+        QDir().mkpath(m_captureDir);
+        // Vague deterministe au centre -> mouvement reproductible (test de parite CPU/GPU).
+        swefluid->setSemiCircularWave(swefluid->gridWidth / 2, swefluid->gridDepth / 2, 20.0, 25.0);
+        swefluid->updateVertexBuffer();
+        m_captureTimer = new QTimer(this);
+        connect(m_captureTimer, &QTimer::timeout, this, [this] { runCaptureStep(); });
+        m_captureTimer->start(700);
+        qDebug() << "[CAPTURE] actif ->" << m_captureDir;
+    }
+}
+
+void GLWidget::runCaptureStep() {
+    const int total = 10;                       // 2 tours sur 5 angles -> montre le mouvement
+    const float cx = swefluid->gridWidth  * 0.5f;
+    const float cz = swefluid->gridDepth  * 0.5f;
+    const QVector3D center(cx, float(swefluid->BaseWaterHeight), cz);
+    const QVector3D poses[5] = {
+        {cx,         80.f,  cz + 200.f},        // face
+        {cx + 200.f, 80.f,  cz        },        // cote
+        {cx + 150.f, 110.f, cz + 150.f},        // diagonale haute
+        {cx + 60.f,  25.f,  cz + 210.f},        // rasant
+        {cx + 40.f,  220.f, cz        },        // plongee
+    };
+    camera->Position = poses[m_captureShot % 5];
+    camera->LookAt(center);
+
+    const QString f = QString("%1/shot_%2.png")
+                          .arg(m_captureDir)
+                          .arg(m_captureShot, 2, 10, QLatin1Char('0'));
+    grabFramebuffer().save(f);
+    qDebug() << "[CAPTURE]" << f << "pose" << (m_captureShot % 5);
+
+    if (++m_captureShot >= total) {
+        m_captureTimer->stop();
+        if (m_simTimer) m_simTimer->stop();   // evite un timeout en file pendant le teardown
+        qDebug() << "[CAPTURE] termine," << total << "images.";
+        QCoreApplication::quit();
+    }
 }
 
 void GLWidget::initializeSkybox()
@@ -706,7 +751,8 @@ void GLWidget::ChangeTerrain(int index){
     case 1: currentTerrainType = TerrainType::Island; break;
     case 2: currentTerrainType = TerrainType::Canal; break;
     case 3: currentTerrainType = TerrainType::None; break;
-    default: currentTerrainType = TerrainType::River; break;
+    case 4: currentTerrainType = TerrainType::Beach; break;
+    default: currentTerrainType = TerrainType::Beach; break;
     }
 
     // Utiliser RebuildMesh pour reconstruire avec les paramètres actuels
@@ -753,7 +799,7 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
 
     // CORRECTION : GridGeometry prend la RÉSOLUTION, pas la taille !
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
-    swefluid = new SWEFluid(grid, 12);
+    swefluid = new SWEFluid(grid, 18);
 
     // Forcer un rafraîchissement
     update();
