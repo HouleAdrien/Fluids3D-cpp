@@ -286,9 +286,13 @@ void GLWidget::initializeGL()
         // Vague deterministe au centre -> mouvement reproductible (test de parite CPU/GPU).
         swefluid->setSemiCircularWave(swefluid->gridWidth / 2, swefluid->gridDepth / 2, 20.0, 25.0);
         swefluid->updateVertexBuffer();
+        // Capture deterministe : on pilote la simu pas-a-pas dans runCaptureStep (nombre
+        // de pas FIXE par image) au lieu du timer wall-clock, pour que CPU et GPU evoluent
+        // a l'identique (test de parite fiable, independant du frame rate).
+        if (m_simTimer) m_simTimer->stop();
         m_captureTimer = new QTimer(this);
         connect(m_captureTimer, &QTimer::timeout, this, [this] { runCaptureStep(); });
-        m_captureTimer->start(700);
+        m_captureTimer->start(100);
         qDebug() << "[CAPTURE] actif ->" << m_captureDir;
     }
 }
@@ -305,6 +309,19 @@ void GLWidget::runCaptureStep() {
         {cx + 60.f,  25.f,  cz + 210.f},        // rasant
         {cx + 40.f,  220.f, cz        },        // plongee
     };
+    // Avance la simu d'un nombre FIXE de pas avant chaque image (deterministe).
+    // NB: au-dela de ~1000 pas cumules la SWE nue sur-raidit au rivage et explose
+    //  (front mouille/sec) -> traite en Phase 3 (deferlement depth-limited).
+    const int kStepsPerShot = 50;
+    makeCurrent();
+    const float dt = getFluidDeltaTime();
+    for (int s = 0; s < kStepsPerShot; ++s)
+        swefluid->ShallowWaterStep(dt);
+    if (swefluid->usesGPU()) swefluid->updateDrawBufferGPU();
+    else                     swefluid->updateVertexBuffer();
+    doneCurrent();
+    time += getShaderDeltaTime();
+
     camera->Position = poses[m_captureShot % 5];
     camera->LookAt(center);
 
@@ -518,6 +535,9 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
 void GLWidget::updateSpheresPhysics(float dt) {
     // Single physics step per visible frame. Called from paintGL() before the FBO passes,
     // so the GL context is current (UpdateParticles uploads the sphere VBO at its end).
+    // Spheres read the water field on the CPU (getWaterHeight/Velocity). In GPU zero-copy
+    // mode that field lives on the GPU, so sync it back first (only when spheres exist).
+    if (!spheres.empty() && swefluid) swefluid->syncFieldFromGPU();
     for (Sphere* sphere : spheres) {
         sphere->UpdateParticles(dt);
     }
@@ -590,10 +610,15 @@ void GLWidget::updateSimulation() {
     for (int i = 0; i < m_swSubSteps; ++i) {
         swefluid->ShallowWaterStep(dt);
     }
+    if (swefluid->usesGPU()) {
+        // Zero-copy : le compute ecrit directement le VBO une fois par frame.
+        swefluid->updateDrawBufferGPU();
+    } else {
+        m_needsBufferUpload = true;   // CPU : paintGL re-uploadera le VBO depuis vertices.
+    }
     doneCurrent();
 
     time += getShaderDeltaTime();
-    m_needsBufferUpload = true;
 
     update(); // Schedule a repaint of the widget.
 }

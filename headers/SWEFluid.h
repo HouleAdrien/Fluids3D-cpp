@@ -91,7 +91,22 @@ private:
     void initCompute();
     void uploadFieldsToGPU();
     void readFieldsFromGPU();
-    void shallowWaterStepGPU(float dt);
+    void shallowWaterStepGPU(float dt);   // 3 passes SWE sur GPU (sans copie CPU)
+
+    // --- Etape 2 : zero-copy. Le compute ecrit directement dans le VBO dessine. ---
+    QOpenGLShaderProgram* m_normalProg  = nullptr;
+    QOpenGLShaderProgram* m_scatterProg = nullptr;
+    GLuint m_groundBuf = 0;        // groundHeight par cellule (statique)
+    GLuint m_normalBuf = 0;        // vec4 normales (ecrit par normals.comp)
+    GLuint m_mapBuf    = 0;        // cellToVertex (statique, -1 = seche/bord)
+    bool   m_fieldDirty = true;    // le champ CPU doit etre re-uploade vers le GPU
+    int    m_vertexCount = 0;      // nb de sommets dans le VBO (cellules mouillees)
+
+public:
+    bool usesGPU() const { return m_useGPU; }
+    void updateDrawBufferGPU();    // normals + scatter dans le VBO (1x / frame)
+    void syncFieldFromGPU();       // readback vers globalGridInfos (consommateurs CPU)
+private:
 
     // Current settings - NOUVEAU SYSTÈME D'IMPULSIONS
     bool currentEnabled = false;

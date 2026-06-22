@@ -7,6 +7,15 @@
 #include <cstring>
 #include <math.h>
 
+// scatter.comp ecrit dans le VBO en supposant 15 floats serres / sommet, a ces offsets.
+// Ces asserts cassent la compilation si VertexData change de layout.
+static_assert(sizeof(VertexData) == 15 * sizeof(float), "scatter.comp: VertexData doit faire 15 floats serres");
+static_assert(offsetof(VertexData, position)    ==  0, "scatter.comp offset");
+static_assert(offsetof(VertexData, normal)      == 12, "scatter.comp offset");
+static_assert(offsetof(VertexData, waterHeight) == 32, "scatter.comp offset");
+static_assert(offsetof(VertexData, velocity)    == 36, "scatter.comp offset");
+static_assert(offsetof(VertexData, fluidHeight) == 48, "scatter.comp offset");
+
 SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLBuffer::IndexBuffer) {
     initializeOpenGLFunctions();
     grid = _grid;
@@ -28,11 +37,16 @@ SWEFluid::~SWEFluid() {
     delete m_advectProg;
     delete m_heightProg;
     delete m_velProg;
+    delete m_normalProg;
+    delete m_scatterProg;
     if (m_gpuReady) {
         if (QOpenGLContext* ctx = QOpenGLContext::currentContext()) {
             QOpenGLExtraFunctions* ef = ctx->extraFunctions();
             ef->glDeleteBuffers(2, m_hBuf);
             ef->glDeleteBuffers(2, m_vBuf);
+            ef->glDeleteBuffers(1, &m_groundBuf);
+            ef->glDeleteBuffers(1, &m_normalBuf);
+            ef->glDeleteBuffers(1, &m_mapBuf);
         }
     }
 }
@@ -165,6 +179,8 @@ void SWEFluid::initCompute() {
     m_advectProg = makeProg(":/advect.comp");
     m_heightProg = makeProg(":/update_height.comp");
     m_velProg    = makeProg(":/update_velocities.comp");
+    m_normalProg = makeProg(":/normals.comp");
+    m_scatterProg= makeProg(":/scatter.comp");
     m_hCPU.resize(N); m_vCPU.resize(N * 2);
     ef->glGenBuffers(2, m_hBuf); ef->glGenBuffers(2, m_vBuf);
     for (int k = 0; k < 2; ++k) {
@@ -174,8 +190,40 @@ void SWEFluid::initCompute() {
         ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*2*sizeof(float), nullptr, GL_DYNAMIC_DRAW);
     }
     ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    // --- Buffers statiques pour le zero-copy ---
+    m_vertexCount = static_cast<int>(vertices.size());
+
+    // groundHeight par cellule (bathymetrie, fixe)
+    std::vector<float> ground(N);
+    for (int i = 0; i < N; ++i) ground[i] = globalGridInfos[i].groundHeight;
+
+    // cellToVertex : index du sommet dans le VBO, ou -1 si cellule seche OU bord fige
+    // (les bords ne sont jamais reecrits, comme dans le chemin CPU).
+    std::vector<int> cellToVertex(N, -1);
+    for (int z = 0; z < gridDepth; ++z) {
+        for (int x = 0; x < gridWidth; ++x) {
+            const int vi = vertexIndexMap[x][z];
+            if (vi >= 0 && vertices[vi].isBorder == 0.0f)
+                cellToVertex[idx(x, z)] = vi;
+        }
+    }
+
+    ef->glGenBuffers(1, &m_groundBuf);
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_groundBuf);
+    ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*sizeof(float), ground.data(), GL_STATIC_DRAW);
+
+    ef->glGenBuffers(1, &m_mapBuf);
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_mapBuf);
+    ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*sizeof(int), cellToVertex.data(), GL_STATIC_DRAW);
+
+    ef->glGenBuffers(1, &m_normalBuf);
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_normalBuf);
+    ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*4*sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+
+    ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     m_src = 0; m_gpuReady = true;
-    qDebug() << "GPU compute pret. Cellules:" << N;
+    qDebug() << "GPU compute pret (zero-copy). Cellules:" << N << "Sommets:" << m_vertexCount;
 }
 
 void SWEFluid::uploadFieldsToGPU() {
@@ -213,7 +261,9 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     if (!m_gpuReady) initCompute();
     QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
     const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
-    uploadFieldsToGPU();
+    // Zero-copy : le champ reste sur le GPU entre les pas. On n'uploade que si le CPU
+    // l'a modifie (vague, courant, init), et on ne fait jamais de readback ici.
+    if (m_fieldDirty) { uploadFieldsToGPU(); m_fieldDirty = false; }
     const int dst = 1 - m_src;
     // 1) ADVECT : src -> dst
     m_advectProg->bind();
@@ -246,43 +296,89 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     m_velProg->release();
+    // Pas de readback : les donnees restent sur le GPU (zero-copy).
+}
+
+// Calcule les normales puis ecrit le resultat directement dans le VBO dessine.
+// A appeler une fois par frame, apres la boucle de sous-pas. Aucune copie CPU.
+void SWEFluid::updateDrawBufferGPU() {
+    if (!m_gpuReady) return;
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
+
+    // 1) Normales depuis la hauteur courante (m_hBuf[m_src]) -> m_normalBuf
+    m_normalProg->bind();
+    m_normalProg->setUniformValue("gridWidth", gridWidth);
+    m_normalProg->setUniformValue("gridDepth", gridDepth);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_normalBuf);
+    ef->glDispatchCompute(gx, gy, 1);
+    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    // 2) Scatter : ecrit pos.y / normal / waterHeight / velocity / fluidHeight dans le VBO
+    m_scatterProg->bind();
+    m_scatterProg->setUniformValue("gridWidth", gridWidth);
+    m_scatterProg->setUniformValue("gridDepth", gridDepth);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_normalBuf);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_mapBuf);
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, arrayBuf.bufferId());  // SSBO == VBO
+    ef->glDispatchCompute(gx, gy, 1);
+    m_scatterProg->release();
+    // Le VBO va etre lu comme attributs de sommets au prochain dessin.
+    ef->glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+}
+
+// Readback du champ GPU vers globalGridInfos, pour les consommateurs CPU (spheres,
+// courant). Couteux : a n'appeler que lorsque c'est necessaire.
+void SWEFluid::syncFieldFromGPU() {
+    if (!m_useGPU || !m_gpuReady) return;
     readFieldsFromGPU();
 }
 
 void SWEFluid::ShallowWaterStep(float dt) {
 
     if (m_useGPU) {
-        // Chemin GPU : Advect + Update_height + Update_velocities en compute shaders.
+        // Chemin GPU zero-copy : la simu reste sur le GPU. Le VBO dessine est mis a jour
+        // une fois par frame par updateDrawBufferGPU() (normals + scatter) -> pas de tail CPU.
         shallowWaterStepGPU(dt);
-        for (auto& v : globalGridInfos) v.fluidHeight = v.waterHeight + v.groundHeight;
-    } else {
-        // Chemin CPU de reference (parite / repli si pas de compute).
-        std::vector<VertexData> tempVertices = globalGridInfos;
-
-        // Steps 1, 2, and 3: Advect for water height and velocities
-        Advect(tempVertices, globalGridInfos, dt);
-
-        // Steps 4, 5, and 6: Update velocities and water height
-        for (size_t i = 0; i < globalGridInfos.size(); ++i) {
-            if (globalGridInfos[i].velocity.x() == 0 && globalGridInfos[i].velocity.y() == 0) {
-                // Maintain existing water height if velocity is zero
-                tempVertices[i].waterHeight = globalGridInfos[i].waterHeight;
-            }
-            globalGridInfos[i].velocity = tempVertices[i].velocity;
-            globalGridInfos[i].waterHeight = tempVertices[i].waterHeight;
+        if (currentEnabled) {
+            // ApplyCurrent travaille sur le champ CPU : readback -> applique -> re-upload.
+            syncFieldFromGPU();
+            ApplyCurrent(dt);
+            m_fieldDirty = true;
         }
-
-        // Step 7: Update height
-        Update_height(dt);
-
-        // Step 8: Calculate total fluid height
-        for (auto& vertex : globalGridInfos) {
-            vertex.fluidHeight = vertex.waterHeight + vertex.groundHeight;
-        }
-
-        // Step 9: Update velocities
-        Update_velocities(dt);
+        return;
     }
+
+    // ===== Chemin CPU de reference (parite / repli si pas de compute) =====
+    std::vector<VertexData> tempVertices = globalGridInfos;
+
+    // Steps 1, 2, and 3: Advect for water height and velocities
+    Advect(tempVertices, globalGridInfos, dt);
+
+    // Steps 4, 5, and 6: Update velocities and water height
+    for (size_t i = 0; i < globalGridInfos.size(); ++i) {
+        if (globalGridInfos[i].velocity.x() == 0 && globalGridInfos[i].velocity.y() == 0) {
+            // Maintain existing water height if velocity is zero
+            tempVertices[i].waterHeight = globalGridInfos[i].waterHeight;
+        }
+        globalGridInfos[i].velocity = tempVertices[i].velocity;
+        globalGridInfos[i].waterHeight = tempVertices[i].waterHeight;
+    }
+
+    // Step 7: Update height
+    Update_height(dt);
+
+    // Step 8: Calculate total fluid height
+    for (auto& vertex : globalGridInfos) {
+        vertex.fluidHeight = vertex.waterHeight + vertex.groundHeight;
+    }
+
+    // Step 9: Update velocities
+    Update_velocities(dt);
 
     // Step 10: Apply current if enabled
     ApplyCurrent(dt);
@@ -291,7 +387,6 @@ void SWEFluid::ShallowWaterStep(float dt) {
     for (auto& vertex : globalGridInfos) {
         vertex.position.setY(vertex.fluidHeight);
     }
-
 
     computeNormal();
 
@@ -458,9 +553,10 @@ QVector2D SWEFluid::getWaterVelocity(float x, float z) {
     const int gridX = std::max(0, std::min(static_cast<int>(round(x)), gridWidth  - 1));
     const int gridZ = std::max(0, std::min(static_cast<int>(round(z)), gridDepth - 1));
 
-    const int vi = vertexIndexMap[gridX][gridZ];
-    if (vi != -1) {
-        return vertices[vi].velocity;
+    // Read from globalGridInfos (kept fresh by syncFieldFromGPU in GPU mode), not the
+    // CPU vertices array which is stale under zero-copy. Matches getWaterHeight().
+    if (vertexIndexMap[gridX][gridZ] != -1) {
+        return globalGridInfos[idx(gridX, gridZ)].velocity;
     }
     return QVector2D();
 }
@@ -508,6 +604,7 @@ void SWEFluid::setWaterHeightAt(int x, int z, double height) {
 
     cell.waterHeight += height;
     cell.position.setY(cell.groundHeight + cell.waterHeight);
+    m_fieldDirty = true;   // GPU: re-uploader le champ modifie au prochain pas
 
     const int vertexIndex = vertexIndexMap[x][z];
     if (vertexIndex != -1) {

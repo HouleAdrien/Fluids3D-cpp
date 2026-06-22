@@ -15,5 +15,7 @@
         <file>advect.comp</file>
         <file>update_height.comp</file>
         <file>update_velocities.comp</file>
+        <file>normals.comp</file>
+        <file>scatter.comp</file>
     </qresource>
 </RCC>
