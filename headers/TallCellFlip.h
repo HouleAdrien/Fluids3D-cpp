@@ -22,12 +22,13 @@
 #include <QMatrix4x4>
 #include <QVector3D>
 #include "GridGeometry.h"
+#include "TuningConfig.h"
 
 class SWEFluid;   // SWE->FLIP coupling: incoming wave = inflow at the sea-side boundary
 
 class TallCellFlip : protected QOpenGLExtraFunctions {
 public:
-    TallCellFlip(GridGeometry* grid, float waterBase);
+    TallCellFlip(GridGeometry* grid, float waterBase, const TuningConfig& cfg);
     ~TallCellFlip();
 
     void setSWE(SWEFluid* s) { m_swe = s; }   // source of the incoming wave (read on CPU side)
@@ -43,6 +44,7 @@ public:
 
 private:
     GridGeometry* m_grid;
+    TuningConfig  m_cfg;   // centralized FLUIDS_* knobs (also read in seedParticles/step)
     float m_base;
     bool  m_ready = false;
 

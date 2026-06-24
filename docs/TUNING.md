@@ -54,6 +54,8 @@ See [ROLLER_AND_SWE.md](ROLLER_AND_SWE.md) for the roller physics.
 | `FLUIDS_FLIP_DAMFRAC` | 0.35 | float | Dam fraction of the slab. |
 | `FLUIDS_FLIP_V0` | 0.0 | float | Initial onshore push (m/s). |
 | `FLUIDS_FLIP_PROFILE` | off | bool | `=1` prints per-step GPU timing. |
+| `FLUIDS_FLIP_SMOOTHD` | 0.5 | float | Depth-blur clamp (× particle radius) for surface smoothing. |
+| `FLUIDS_FLIP_BLURITERS` | 3 | int | Depth-blur horizontal/vertical passes. |
 
 ## Render / mode select (`GLWidget`)
 

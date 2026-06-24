@@ -20,30 +20,27 @@ static_assert(offsetof(VertexData, velocity)    == 36, "scatter.comp offset");
 static_assert(offsetof(VertexData, fluidHeight) == 48, "scatter.comp offset");
 static_assert(offsetof(VertexData, isWaveFront) == 60, "scatter.comp offset");
 
-SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLBuffer::IndexBuffer) {
+SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight, const TuningConfig& cfg) : indexBuf(QOpenGLBuffer::IndexBuffer) {
     initializeOpenGLFunctions();
     grid = _grid;
     gridDepth = grid->gridDepth;
     gridWidth = grid->gridWidth;
     BaseWaterHeight =_BaseWaterHeight;
-    // Runtime tuning knobs (waves / breaking) — no recompile needed.
-    bool ok = false;
-    float v;
-    v = qEnvironmentVariable("FLUIDS_VELCLAMP").toFloat(&ok); if (ok && v > 0) m_velClamp = v;
-    v = qEnvironmentVariable("FLUIDS_AMP").toFloat(&ok);      if (ok && v > 0) m_waveAmplitude = v;
-    v = qEnvironmentVariable("FLUIDS_PHASESPD").toFloat(&ok); if (ok && v > 0) m_wavePhaseSpeed = v;
-    v = qEnvironmentVariable("FLUIDS_CRESTLAMBDA").toFloat(&ok); if (ok && v >= 0) m_crestLambda = v;
-    v = qEnvironmentVariable("FLUIDS_BREAKRATIO").toFloat(&ok); if (ok && v > 0) m_breakDepthRatio = v;
-    v = qEnvironmentVariable("FLUIDS_MAC").toFloat(&ok);       if (ok && v >= 0) m_macStrength = v;
-    // Roller knobs (Thurey et al.): pv/pm/tg + sheet calibration.
-    v = qEnvironmentVariable("FLUIDS_PV").toFloat(&ok);        if (ok && v >= 0) m_pv = v;
-    v = qEnvironmentVariable("FLUIDS_PM").toFloat(&ok);        if (ok && v >= 0) m_pm = v;
-    v = qEnvironmentVariable("FLUIDS_TG").toFloat(&ok);        if (ok && v >  0) m_tg = v;
-    v = qEnvironmentVariable("FLUIDS_SHEET_G").toFloat(&ok);   if (ok)           m_sheetG = v;
-    v = qEnvironmentVariable("FLUIDS_SHEET_LEAD").toFloat(&ok);if (ok && v >= 0) m_sheetLead = v;
-    v = qEnvironmentVariable("FLUIDS_SHEET_LAUNCH").toFloat(&ok); if (ok) m_sheetLaunch = v;
-    v = qEnvironmentVariable("FLUIDS_SHEET_LIFE").toFloat(&ok);if (ok && v >  0) m_sheetLife = v;
-    v = qEnvironmentVariable("FLUIDS_COUPLE").toFloat(&ok);    if (ok && v >= 0) m_coupleGain = v;
+    // Runtime tuning knobs (waves / breaking / roller) come from the centralized config.
+    m_velClamp       = cfg.velClamp;
+    m_waveAmplitude  = cfg.waveAmplitude;
+    m_wavePhaseSpeed = cfg.wavePhaseSpeed;
+    m_crestLambda    = cfg.crestLambda;
+    m_breakDepthRatio= cfg.breakDepthRatio;
+    m_macStrength    = cfg.macStrength;
+    m_pv             = cfg.pv;
+    m_pm             = cfg.pm;
+    m_tg             = cfg.tg;
+    m_sheetG         = cfg.sheetG;
+    m_sheetLead      = cfg.sheetLead;
+    m_sheetLaunch    = cfg.sheetLaunch;
+    m_sheetLife      = cfg.sheetLife;
+    m_coupleGain     = cfg.coupleGain;
     arrayBuf.create();
     indexBuf.create();
 

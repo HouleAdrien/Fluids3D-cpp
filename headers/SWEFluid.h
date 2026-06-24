@@ -7,6 +7,7 @@
 #include <QVector3D>
 #include <QVector2D>
 #include "GridGeometry.h"
+#include "TuningConfig.h"
 #include <vector>
 #include <deque>
 #include <cstdint>
@@ -43,7 +44,7 @@ enum class BreakMode { ParametricTube, TallCellFlip };
 
 class SWEFluid : protected QOpenGLFunctions {
 public:
-    SWEFluid(GridGeometry* _grid,int _BaseWaterHeight);
+    SWEFluid(GridGeometry* _grid,int _BaseWaterHeight, const TuningConfig& cfg);
     ~SWEFluid();
 
     int gridWidth, gridDepth;

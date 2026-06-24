@@ -220,16 +220,16 @@ void GLWidget::initializeGL()
 
     grid = new GridGeometry(300,300,TerrainType::Beach);   // wider domain, gentler slope — gives waves room to shoal
 
-    swefluid = new SWEFluid(grid,18);
+    swefluid = new SWEFluid(grid,18,m_cfg);
     readTuning();    // seed m_tuning from the first object's defaults/env vars (without overwriting them)
 
     // Mode B volumetric solver. initializeGL() may be called again on context recreation,
     // so we always recreate cleanly. FLUIDS_BREAKMODE=1 forces Mode B (useful in capture mode).
-    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);
+    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f, m_cfg);
     m_flip->setSWE(swefluid);   // must be called BEFORE init(): seed fills up to the SWE water surface
     m_flip->init();
-    m_flipSolo = (qEnvironmentVariable("FLUIDS_FLIP_KEEPOCEAN") != "1");
-    if (qEnvironmentVariable("FLUIDS_BREAKMODE").toInt() == 1) {
+    m_flipSolo = !m_cfg.flipKeepOcean;
+    if (m_cfg.breakModeB) {
         m_tuning.breakMode = 1;
         swefluid->setBreakMode(BreakMode::TallCellFlip);
     }
@@ -308,23 +308,22 @@ void main(){
     // Guard on !m_captureTimer: initializeGL() may be called again if the GL context is
     // recreated on first display — arm the capture (and the wavemaker) only once.
     // Wave-amplitude heatmap (FLUIDS_DEBUG_HEIGHT=1).
-    m_debugHeight = (qEnvironmentVariable("FLUIDS_DEBUG_HEIGHT") == "1");
+    m_debugHeight = m_cfg.debugHeight;
 
     m_captureDir = qEnvironmentVariable("FLUIDS_CAPTURE_DIR");
     if (!m_captureDir.isEmpty()) {
-        bool ok = false;
-        int s = qEnvironmentVariable("FLUIDS_CAP_STEPS").toInt(&ok); if (ok && s > 0) m_capSteps = s;
-        int n = qEnvironmentVariable("FLUIDS_CAP_SHOTS").toInt(&ok); if (ok && n > 0) m_capShots = n;
-        m_capSeek = (qEnvironmentVariable("FLUIDS_CAP_SEEK") == "1");
+        m_capSteps = m_cfg.capSteps;
+        m_capShots = m_cfg.capShots;
+        m_capSeek  = m_cfg.capSeek;
         // initializeGL() may be called again (GL context recreation) — swefluid is
         // rebuilt each time. Re-enable the wavemaker on the CURRENT object so the second
         // init does not leave it disabled and capture a flat sea.
         swefluid->SetCurrentEnabled(true);
-        // Capture calibration: amplitude/break ratio are settable via env vars without recompiling,
-        // so we can film a scene that actually breaks (roller + spray + foam).
-        float a  = qEnvironmentVariable("FLUIDS_CAP_AMP").toFloat(&ok);        if (ok && a  > 0) SetWaveAmplitude(a);
-        float br = qEnvironmentVariable("FLUIDS_CAP_BREAKRATIO").toFloat(&ok); if (ok && br > 0) SetBreakRatio(br);
-        int   bm = qEnvironmentVariable("FLUIDS_CAP_BREAKMODE").toInt(&ok);    if (ok && bm >= 0) SetBreakMode(bm); // 0=roller A, 1=FLIP B
+        // Capture calibration: amplitude/break ratio/mode overrides so we can film a scene
+        // that actually breaks (roller + spray + foam).
+        if (m_cfg.capAmp)        SetWaveAmplitude(*m_cfg.capAmp);
+        if (m_cfg.capBreakRatio) SetBreakRatio(*m_cfg.capBreakRatio);
+        if (m_cfg.capBreakMode)  SetBreakMode(*m_cfg.capBreakMode); // 0=roller A, 1=FLIP B
         swefluid->updateVertexBuffer();
         if (!m_captureTimer) {
             QDir().mkpath(m_captureDir);
@@ -379,11 +378,8 @@ void GLWidget::runCaptureStep() {
     const float ang   = 6.2831853f * float(m_captureShot) / float(m_capShots);
     // Adjustable framing (FLUIDS_CAP_RADIUS in cells, FLUIDS_CAP_HEIGHT above rest level) for
     // a close profile view of the surf zone (to judge roller curl).
-    bool okR=false, okH=false;
-    float rEnv = qEnvironmentVariable("FLUIDS_CAP_RADIUS").toFloat(&okR);
-    float hEnv = qEnvironmentVariable("FLUIDS_CAP_HEIGHT").toFloat(&okH);
-    const float radius= okR && rEnv>0 ? rEnv : 0.46f * float(std::max(swefluid->gridWidth, swefluid->gridDepth));
-    const float hgt   = float(swefluid->BaseWaterHeight) + (okH ? hEnv : 14.0f);
+    const float radius= m_cfg.capRadius.value_or(0.46f * float(std::max(swefluid->gridWidth, swefluid->gridDepth)));
+    const float hgt   = float(swefluid->BaseWaterHeight) + m_cfg.capHeight.value_or(14.0f);
     camera->Position  = center + QVector3D(radius * std::cos(ang), hgt - center.y(), radius * std::sin(ang));
     camera->LookAt(center);
 
@@ -958,10 +954,10 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
 
     // Note: GridGeometry takes RESOLUTION, not world size.
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
-    swefluid = new SWEFluid(grid, 18);
+    swefluid = new SWEFluid(grid, 18, m_cfg);
     swefluid->SetCurrentEnabled(m_wavesEnabled);   // re-apply wavemaker state to the new object
     applyTuning();                                 // re-apply UI tuning (waves/roller)
-    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);  // Mode B follows the new grid
+    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f, m_cfg);  // Mode B follows the new grid
     m_flip->setSWE(swefluid); m_flip->init();
     doneCurrent();
 

@@ -114,6 +114,7 @@ private:
     QMatrix4x4 m_model;
     static bool m_transparent;
 
+    TuningConfig m_cfg = TuningConfig::fromEnv();   // all FLUIDS_* knobs, loaded once
     SWEFluid* swefluid = nullptr;
     TallCellFlip* m_flip = nullptr;   // Mode B: tall-cell+FLIP volumetric solver
     bool m_flipSolo = true;           // Mode B: hide planar water (FLUIDS_FLIP_KEEPOCEAN=1 shows both)

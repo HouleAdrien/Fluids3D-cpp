@@ -7,30 +7,26 @@
 #include <vector>
 #include <cmath>
 
-// ---- env helpers (calibration without recompiling) ----
-static int   envI(const char* k,int d){ bool ok=false; int v=qEnvironmentVariable(k).toInt(&ok); return ok?v:d; }
-static float envF(const char* k,float d){ bool ok=false; float v=qEnvironmentVariable(k).toFloat(&ok); return ok?v:d; }
-
-TallCellFlip::TallCellFlip(GridGeometry* grid, float waterBase) : m_grid(grid), m_base(waterBase) {
-    m_nx = envI("FLUIDS_FLIP_NX", 64);
-    m_ny = envI("FLUIDS_FLIP_NY", 24);
-    m_nz = envI("FLUIDS_FLIP_NZ", 64);
-    // Default h: nx cells span the full grid width (the slab covers the entire water area, like the
-    // water plane). Larger cells = broad coverage at constant cost (see seedParticles).
-    m_h  = envF("FLUIDS_FLIP_H", std::max(grid->gridWidth/float(m_nx), grid->gridDepth/float(m_nz)));
-    m_jacobiIters = envI("FLUIDS_FLIP_JACOBI", 40);  // RB-GS sweeps (2 dispatches each)
-    m_ppc         = envI("FLUIDS_FLIP_PPC", 8);   // higher ppc fills the sheet with no gaps
-    m_volStiff    = envF("FLUIDS_FLIP_VOLK", 1.0f);   // 0 -> disable volume control
-    m_flipness    = envF("FLUIDS_FLIP_FLIPNESS", 0.0f);    // pure APIC by default
-    m_sor         = envF("FLUIDS_FLIP_SOR", 1.3f);          // Poisson SOR factor (1=pure GS; >1.5 unstable here)
-    m_extrapSweeps= envI("FLUIDS_FLIP_EXTRAP", 4);          // air-velocity extrapolation sweeps
-    m_reseedEvery = envI("FLUIDS_FLIP_RESEED", 8);          // reseeding every N steps (0=off)
-    m_hydro       = envI("FLUIDS_FLIP_HYDRO", 0)!=0;        // grid-side gravity + warm-start (default off)
-    // The narrow-range filter (sigma=1.2) smooths a CONTINUOUS CAULIFLOWER; it does not fill HOLES.
-    // So we keep splats LARGE and contiguous (solid surface depth, no gaps); the filter + tight clamp
-    // (see render: sigmaD=0.5*radius, multiple iterations) then flatten the per-sphere bumps.
-    // (Small splats -> holes -> carpet of spheres -> worse; lesson from the first capture.)
-    m_radius      = envF("FLUIDS_FLIP_RADIUS", 0.9f*m_h);
+TallCellFlip::TallCellFlip(GridGeometry* grid, float waterBase, const TuningConfig& cfg)
+    : m_grid(grid), m_cfg(cfg), m_base(waterBase) {
+    // All knobs come from the centralized config; grid-dependent ones resolve their auto
+    // default here (h) or in seedParticles (ny, oy).
+    m_nx = cfg.flipNX;
+    m_ny = cfg.flipNY.value_or(24);   // placeholder; auto-sized in seedParticles when unset
+    m_nz = cfg.flipNZ;
+    // Default h: nx cells span the full grid width (the slab covers the entire water area).
+    m_h  = cfg.flipH.value_or(std::max(grid->gridWidth/float(m_nx), grid->gridDepth/float(m_nz)));
+    m_jacobiIters = cfg.flipJacobi;
+    m_ppc         = cfg.flipPPC;
+    m_volStiff    = cfg.flipVolK;
+    m_flipness    = cfg.flipFlipness;
+    m_sor         = cfg.flipSOR;
+    m_extrapSweeps= cfg.flipExtrap;
+    m_reseedEvery = cfg.flipReseed;
+    m_hydro       = cfg.flipHydro;
+    // Keep splats large and contiguous (no holes); the narrow-range filter + tight clamp at
+    // render time flatten the per-sphere bumps. Default radius = 0.9*h.
+    m_radius      = cfg.flipRadius.value_or(0.9f*m_h);
 }
 
 TallCellFlip::~TallCellFlip() {
@@ -99,8 +95,8 @@ void TallCellFlip::seedParticles(){
     const int W=m_grid->gridWidth, D=m_grid->gridDepth; (void)W; (void)D;
     // Mode B: the slab covers the ENTIRE water area (same extent as the water plane), origin at the
     // grid corner. Dry columns (terrain above the water sheet) receive no particles.
-    float ox = envF("FLUIDS_FLIP_OX", 0.0f);
-    float oz = envF("FLUIDS_FLIP_OZ", 0.0f);
+    float ox = m_cfg.flipOX;
+    float oz = m_cfg.flipOZ;
     auto wx=[&](int i){ return ox + (i+0.5f)*m_h; };
     auto wz=[&](int k){ return oz + (k+0.5f)*m_h; };
 
@@ -112,9 +108,8 @@ void TallCellFlip::seedParticles(){
         ground[i+m_nx*k]=g; gmin=std::min(gmin,g);
     }
     // vertical: from the bottom (below gmin) up past the resting water surface; m_ny auto-sized (unless overridden).
-    float oy = envF("FLUIDS_FLIP_OY", gmin - m_h);
-    bool okNY=false; qEnvironmentVariable("FLUIDS_FLIP_NY").toInt(&okNY);
-    if(!okNY) m_ny = std::max(8, std::min(48, int(std::ceil((m_base+8.0f - oy)/m_h))+1));
+    float oy = m_cfg.flipOY.value_or(gmin - m_h);
+    if(!m_cfg.flipNY) m_ny = std::max(8, std::min(48, int(std::ceil((m_base+8.0f - oy)/m_h))+1));
 
     m_origin = QVector3D(ox,oy,oz);
     m_centroid = m_origin + QVector3D(m_nx*m_h*0.5f, 0.0f, m_nz*m_h*0.5f);
@@ -151,15 +146,15 @@ void TallCellFlip::seedParticles(){
     else if(seaSide==2) onshore=QVector3D(0,0, 1); else onshore=QVector3D(0,0,-1);
     m_seaSide=seaSide; m_onshore=onshore;            // drives the wavemaker at the sea-side boundary
     m_alongLen = (seaSide<2)? m_nz : m_nx;
-    m_inletBand= envI("FLUIDS_FLIP_INBAND", 8);
-    m_inGain   = envF("FLUIDS_FLIP_INGAIN", 0.4f);
-    m_inLift   = envF("FLUIDS_FLIP_INLIFT", 6.0f);
+    m_inletBand= m_cfg.flipInBand;
+    m_inGain   = m_cfg.flipInGain;
+    m_inLift   = m_cfg.flipInLift;
 
     // The slab starts at REST (no scripted dam by default); the SWE incident wave injected at the
     // sea-side boundary (see step()) is now the driver. Knobs kept for experimentation.
-    const float damH   = envF("FLUIDS_FLIP_DAMH", 0.0f);   // dam overelevation (m; 0 = at rest)
-    const float damFrac= envF("FLUIDS_FLIP_DAMFRAC", 0.35f);
-    const float v0     = envF("FLUIDS_FLIP_V0", 0.0f);     // initial onshore push (m/s)
+    const float damH   = m_cfg.flipDamH;     // dam overelevation (m; 0 = at rest)
+    const float damFrac= m_cfg.flipDamFrac;
+    const float v0     = m_cfg.flipV0;       // initial onshore push (m/s)
     const int   ppc    = m_ppc;                            // particles per cell (target density)
 
     auto inDam=[&](int i,int k){
@@ -229,7 +224,7 @@ void TallCellFlip::step(float dt){
     QOpenGLExtraFunctions* ef = this; // (this inherits QOpenGLExtraFunctions)
     // ponytail: FLUIDS_FLIP_PROFILE=1 -> glFinish + timer (measures GPU solver cost).
     // glFinish stalls the pipeline, so reserve for profiling; off in normal use.
-    static bool prof = qEnvironmentVariable("FLUIDS_FLIP_PROFILE")=="1";
+    const bool prof = m_cfg.flipProfile;
     static QElapsedTimer st; static double sacc=0; static int scnt=0;
     if(prof){ glFinish(); st.restart(); }
     const int gP=(m_nP+255)/256;
@@ -460,7 +455,7 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
                           GLuint skyboxCubemap,GLuint targetFbo,int vpW,int vpH){
     if(!m_ready || m_nP==0) return;
     QOpenGLExtraFunctions* ef=this;
-    static bool prof = qEnvironmentVariable("FLUIDS_FLIP_PROFILE")=="1";
+    const bool prof = m_cfg.flipProfile;
     static QElapsedTimer rt; static double racc=0; static int rcnt=0;
     if(prof){ glFinish(); rt.restart(); }
     ensureFbo(vpW,vpH);
@@ -489,8 +484,8 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
     m_blurProg->bind();
     // narrow-range filter: tight clamp (0.5*radius) flattens per-sphere bumps while preserving
     // real waves (amplitude >> radius); iterated H/V passes widen the smoothing footprint.
-    static float smoothD = envF("FLUIDS_FLIP_SMOOTHD", 0.5f);
-    static int   blurIters = envI("FLUIDS_FLIP_BLURITERS", 3);
+    const float smoothD = m_cfg.flipSmoothD;
+    const int   blurIters = m_cfg.flipBlurIters;
     m_blurProg->setUniformValue("srcDepth",0);
     m_blurProg->setUniformValue("sigmaD", m_radius*smoothD);
     glBindFramebuffer(GL_FRAMEBUFFER,m_blurFbo); glViewport(0,0,m_halfW,m_halfH);
