@@ -37,6 +37,9 @@ public:
     void SetCurrentDirection(int direction);
     void SetSimulationSpeed(float speed);
     void RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize);
+    // Wave-amplitude heatmap overlay (red=trough, green=rest, magenta=crest). Default comes
+    // from FLUIDS_DEBUG_HEIGHT; this lets the UI toggle it live.
+    void SetDebugHeight(bool b) { m_debugHeight = b; update(); }
 
     // Tuning live des vagues / deferlement / rouleau (pilote par l'IHM). Memorise pour
     // re-appliquer apres un RebuildMesh (qui recree swefluid), comme m_wavesEnabled.
@@ -66,7 +69,6 @@ protected:
 private:
     void setupVertexAttribs();
     void updateProjectionMatrix();
-    void renderTestPoint(const QVector3D& point);
     void updateSpheresPhysics(float dt);   // CPU + GPU upload; called once per paintGL.
     void renderSpheres();                  // Render-only; called by each RenderScene pass.
     void resolveSphereCollisions();

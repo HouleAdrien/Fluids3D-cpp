@@ -13,8 +13,6 @@
         <file alias="grid_fshader.glsl">shaders/render/grid_fshader.glsl</file>
         <file alias="sphere_vshader.glsl">shaders/render/sphere_vshader.glsl</file>
         <file alias="sphere_fshader.glsl">shaders/render/sphere_fshader.glsl</file>
-        <file alias="ray_fshader.glsl">shaders/render/ray_fshader.glsl</file>
-        <file alias="ray_vshader.glsl">shaders/render/ray_vshader.glsl</file>
         <file alias="wave_roller_vshader.glsl">shaders/render/wave_roller_vshader.glsl</file>
         <file alias="wave_roller_fshader.glsl">shaders/render/wave_roller_fshader.glsl</file>
         <!-- SWE (compute) -->

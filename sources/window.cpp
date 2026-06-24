@@ -12,6 +12,7 @@
 #include <QSlider>
 #include <QGroupBox>
 #include <QScrollArea>
+#include <QCheckBox>
 #include <functional>
 
 Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
@@ -62,6 +63,11 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     dropdown1->setCurrentIndex(4);  // Plage par defaut (scene plage GEBCO)
     sceneLayout->addWidget(dropdown1);
     connect(dropdown1, SIGNAL(currentIndexChanged(int)), this, SLOT(onFirstDropdownChanged(int)));
+
+    // Wave-amplitude heatmap overlay (debug view; also settable via FLUIDS_DEBUG_HEIGHT=1).
+    QCheckBox *debugHeightCheck = new QCheckBox(tr("Heatmap d'amplitude"));
+    sceneLayout->addWidget(debugHeightCheck);
+    connect(debugHeightCheck, &QCheckBox::toggled, this, [this](bool on){ glWidget->SetDebugHeight(on); });
 
     dropdownLayout->addWidget(sceneGroup);
 
