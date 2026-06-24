@@ -7,7 +7,7 @@
 #include <vector>
 #include <cmath>
 
-// ---- helpers env (calibration sans recompiler) ----
+// ---- env helpers (calibration without recompiling) ----
 static int   envI(const char* k,int d){ bool ok=false; int v=qEnvironmentVariable(k).toInt(&ok); return ok?v:d; }
 static float envF(const char* k,float d){ bool ok=false; float v=qEnvironmentVariable(k).toFloat(&ok); return ok?v:d; }
 
@@ -15,21 +15,21 @@ TallCellFlip::TallCellFlip(GridGeometry* grid, float waterBase) : m_grid(grid), 
     m_nx = envI("FLUIDS_FLIP_NX", 64);
     m_ny = envI("FLUIDS_FLIP_NY", 24);
     m_nz = envI("FLUIDS_FLIP_NZ", 64);
-    // h par defaut : nx cellules couvrent toute la grille (la dalle = toute la zone d'eau, comme le
-    // plan d'eau). Cellules plus grosses = couverture large a cout constant (cf. seedParticles).
+    // Default h: nx cells span the full grid width (the slab covers the entire water area, like the
+    // water plane). Larger cells = broad coverage at constant cost (see seedParticles).
     m_h  = envF("FLUIDS_FLIP_H", std::max(grid->gridWidth/float(m_nx), grid->gridDepth/float(m_nz)));
-    m_jacobiIters = envI("FLUIDS_FLIP_JACOBI", 40);  // balayages RB-GS (2 dispatches chacun)
-    m_ppc         = envI("FLUIDS_FLIP_PPC", 8);   // R1.1 : densifie la lame (surface jointive)
-    m_volStiff    = envF("FLUIDS_FLIP_VOLK", 1.0f);   // 0 -> desactive le controle de volume
-    m_flipness    = envF("FLUIDS_FLIP_FLIPNESS", 0.0f);    // S3 : APIC pur par defaut
-    m_sor         = envF("FLUIDS_FLIP_SOR", 1.3f);          // S1/2.3a : sur-relaxation Poisson (1=GS pur ; >1.5 instable ici)
-    m_extrapSweeps= envI("FLUIDS_FLIP_EXTRAP", 4);          // S1/2.1 : balayages extrapolation air
-    m_reseedEvery = envI("FLUIDS_FLIP_RESEED", 8);          // S2/2.4 : reseeding tous les N pas (0=off)
-    m_hydro       = envI("FLUIDS_FLIP_HYDRO", 0)!=0;        // C1/3.1 : gravite grille + warm-start (def off)
-    // R1.1 : le narrow-range filter (1.2) lisse un CHOU-FLEUR CONTINU, il ne comble pas les TROUS.
-    // Donc on garde des splats GROS et jointifs (surface depth sans trou) ; c'est le filtre + le clamp
-    // serre (cf. render: sigmaD=0.5*radius, plusieurs iterations) qui aplatit les bosses spheriques.
-    // (Splats petits = trous = tapis de billes = pire ; lecon de la 1ere capture.)
+    m_jacobiIters = envI("FLUIDS_FLIP_JACOBI", 40);  // RB-GS sweeps (2 dispatches each)
+    m_ppc         = envI("FLUIDS_FLIP_PPC", 8);   // higher ppc fills the sheet with no gaps
+    m_volStiff    = envF("FLUIDS_FLIP_VOLK", 1.0f);   // 0 -> disable volume control
+    m_flipness    = envF("FLUIDS_FLIP_FLIPNESS", 0.0f);    // pure APIC by default
+    m_sor         = envF("FLUIDS_FLIP_SOR", 1.3f);          // Poisson SOR factor (1=pure GS; >1.5 unstable here)
+    m_extrapSweeps= envI("FLUIDS_FLIP_EXTRAP", 4);          // air-velocity extrapolation sweeps
+    m_reseedEvery = envI("FLUIDS_FLIP_RESEED", 8);          // reseeding every N steps (0=off)
+    m_hydro       = envI("FLUIDS_FLIP_HYDRO", 0)!=0;        // grid-side gravity + warm-start (default off)
+    // The narrow-range filter (sigma=1.2) smooths a CONTINUOUS CAULIFLOWER; it does not fill HOLES.
+    // So we keep splats LARGE and contiguous (solid surface depth, no gaps); the filter + tight clamp
+    // (see render: sigmaD=0.5*radius, multiple iterations) then flatten the per-sphere bumps.
+    // (Small splats -> holes -> carpet of spheres -> worse; lesson from the first capture.)
     m_radius      = envF("FLUIDS_FLIP_RADIUS", 0.9f*m_h);
 }
 
@@ -97,21 +97,21 @@ void TallCellFlip::init(){
 
 void TallCellFlip::seedParticles(){
     const int W=m_grid->gridWidth, D=m_grid->gridDepth; (void)W; (void)D;
-    // Mode B : la dalle couvre TOUTE la zone d'eau (comme le plan d'eau), origine au coin de la
-    // grille. Les colonnes seches (terrain au-dessus de la lame) ne recoivent pas de particules.
+    // Mode B: the slab covers the ENTIRE water area (same extent as the water plane), origin at the
+    // grid corner. Dry columns (terrain above the water sheet) receive no particles.
     float ox = envF("FLUIDS_FLIP_OX", 0.0f);
     float oz = envF("FLUIDS_FLIP_OZ", 0.0f);
     auto wx=[&](int i){ return ox + (i+0.5f)*m_h; };
     auto wz=[&](int k){ return oz + (k+0.5f)*m_h; };
 
-    // champ de sol (bathymetrie) aux centres + min pour caler la dalle verticalement
+    // ground field (bathymetry) at cell centers + minimum to anchor the slab vertically
     std::vector<float> ground(m_nx*m_nz);
     float gmin=1e9f;
     for(int k=0;k<m_nz;k++) for(int i=0;i<m_nx;i++){
         float g=m_grid->getHeightAtPosition(wx(i), wz(k));
         ground[i+m_nx*k]=g; gmin=std::min(gmin,g);
     }
-    // vertical : du fond (sous gmin) jusqu'au-dessus de la lame au repos ; m_ny auto (sauf override).
+    // vertical: from the bottom (below gmin) up past the resting water surface; m_ny auto-sized (unless overridden).
     float oy = envF("FLUIDS_FLIP_OY", gmin - m_h);
     bool okNY=false; qEnvironmentVariable("FLUIDS_FLIP_NY").toInt(&okNY);
     if(!okNY) m_ny = std::max(8, std::min(48, int(std::ceil((m_base+8.0f - oy)/m_h))+1));
@@ -121,15 +121,15 @@ void TallCellFlip::seedParticles(){
     m_centroid.setY(m_base);
     auto cellY=[&](int j){ return oy + (j+0.5f)*m_h; };
 
-    // Etape 2 : surface de la lame d'eau SWE par colonne = plafond de remplissage du slab.
-    // L'eau monte JUSQU'A la lame (sol + profondeur SWE), pas au-dessus -> volumetrique flush
-    // avec la lame des le depart (la lame n'est pas plate : surf ~14.5..20.7, cf. fieldStats).
-    // Fallback = repos m_base (colonne seche / champ non pret -> garde wd>0.05 & cap +8m).
+    // Fill the slab up to the SWE water surface per column (ground + SWE depth = fluid height).
+    // Water fills UP TO the sheet, not above it -> volumetrically flush with the SWE layer from
+    // the start (the sheet is not flat: surf ~14.5..20.7, see fieldStats).
+    // Fallback = resting level m_base (dry column / field not ready -> keep wd>0.05 & cap +8m).
     if(m_swe) m_swe->syncFieldFromGPU();
     std::vector<float> surf(m_nx*m_nz, m_base);
     if(m_swe) for(int k=0;k<m_nz;k++) for(int i=0;i<m_nx;i++){
-        float wd = m_swe->getWaterHeight(wx(i), wz(k));      // profondeur d'eau SWE
-        float s  = ground[i+m_nx*k] + wd;                     // surface lame = fluidHeight
+        float wd = m_swe->getWaterHeight(wx(i), wz(k));      // SWE water depth
+        float s  = ground[i+m_nx*k] + wd;                     // fluid surface = fluidHeight
         if(wd>0.05f && s<m_base+8.0f) surf[i+m_nx*k]=s;
     }
 
@@ -139,7 +139,7 @@ void TallCellFlip::seedParticles(){
         solid[i+m_nx*(j+m_ny*k)] = s?2:0;
     }
 
-    // cote mer = bord de plus faible elevation moyenne -> place le dam + direction onshore
+    // sea side = boundary with the lowest mean elevation -> place the wavemaker + onshore direction
     auto meanG=[&](int i0,int i1,int k0,int k1){ double s=0; int n=0;
         for(int k=k0;k<=k1;k++)for(int i=i0;i<=i1;i++){s+=ground[i+m_nx*k];n++;} return float(s/std::max(n,1)); };
     float gMinX=meanG(1,1,1,m_nz-2), gMaxX=meanG(m_nx-2,m_nx-2,1,m_nz-2);
@@ -149,18 +149,18 @@ void TallCellFlip::seedParticles(){
     QVector3D onshore(0,0,0);
     if(seaSide==0) onshore=QVector3D( 1,0,0); else if(seaSide==1) onshore=QVector3D(-1,0,0);
     else if(seaSide==2) onshore=QVector3D(0,0, 1); else onshore=QVector3D(0,0,-1);
-    m_seaSide=seaSide; m_onshore=onshore;            // Etape 2 : pilote le wavemaker au bord mer
+    m_seaSide=seaSide; m_onshore=onshore;            // drives the wavemaker at the sea-side boundary
     m_alongLen = (seaSide<2)? m_nz : m_nx;
     m_inletBand= envI("FLUIDS_FLIP_INBAND", 8);
     m_inGain   = envF("FLUIDS_FLIP_INGAIN", 0.4f);
     m_inLift   = envF("FLUIDS_FLIP_INLIFT", 6.0f);
 
-    // Etape 2 : la dalle demarre au REPOS (plus de dam scripte par defaut) ; l'onde SWE incidente
-    // injectee au bord mer (cf. step()) est desormais le moteur. Knobs gardes pour experimenter.
-    const float damH   = envF("FLUIDS_FLIP_DAMH", 0.0f);   // surcote du dam (m ; 0 = repos)
+    // The slab starts at REST (no scripted dam by default); the SWE incident wave injected at the
+    // sea-side boundary (see step()) is now the driver. Knobs kept for experimentation.
+    const float damH   = envF("FLUIDS_FLIP_DAMH", 0.0f);   // dam overelevation (m; 0 = at rest)
     const float damFrac= envF("FLUIDS_FLIP_DAMFRAC", 0.35f);
-    const float v0     = envF("FLUIDS_FLIP_V0", 0.0f);     // poussee onshore initiale (m/s)
-    const int   ppc    = m_ppc;                            // particules / cellule (densite cible)
+    const float v0     = envF("FLUIDS_FLIP_V0", 0.0f);     // initial onshore push (m/s)
+    const int   ppc    = m_ppc;                            // particles per cell (target density)
 
     auto inDam=[&](int i,int k){
         if(seaSide==0) return i < int(m_nx*damFrac);
@@ -176,10 +176,11 @@ void TallCellFlip::seedParticles(){
     for(int k=0;k<m_nz;k++) for(int j=0;j<m_ny;j++) for(int i=0;i<m_nx;i++){
         int c=i+m_nx*(j+m_ny*k);
         if(solid[c]==2) continue;
-        // -m_radius : le surfaçage (splat de spheres) remonte la surface de ~1 rayon ; on remplit
-        // donc 1 rayon SOUS la lame pour que la surface reconstruite tombe SUR la lame, pas au-dessus.
+        // -m_radius: screen-space surfacing (sphere splats) raises the reconstructed surface by
+        // ~1 radius; fill 1 radius BELOW the SWE sheet so the reconstructed surface lands ON the
+        // sheet, not above it.
         float level = surf[i+m_nx*k] - m_radius + (inDam(i,k)? damH : 0.0f);
-        if(cellY(j) > level) continue;                       // au-dessus de la surface de la lame SWE
+        if(cellY(j) > level) continue;                       // above the SWE water surface
         for(int p=0;p<ppc;p++){
             float px=ox+(i+U(rng))*m_h, py=oy+(j+U(rng))*m_h, pz=oz+(k+U(rng))*m_h;
             posv.push_back(px); posv.push_back(py); posv.push_back(pz); posv.push_back(1.0f);
@@ -188,10 +189,10 @@ void TallCellFlip::seedParticles(){
     }
     m_nP = int(posv.size()/4);
 
-    // --- allocation des buffers GPU ---
+    // --- GPU buffer allocation ---
     m_posBuf = makeBuf(GLsizeiptr(posv.size()*sizeof(float)), posv.data(), GL_DYNAMIC_DRAW);
     m_velBuf = makeBuf(GLsizeiptr(velv.size()*sizeof(float)), velv.data(), GL_DYNAMIC_DRAW);
-    std::vector<float> cz(size_t(m_nP)*3*4, 0.0f);   // APIC : C = 0 au repos (3 vec4/particule)
+    std::vector<float> cz(size_t(m_nP)*3*4, 0.0f);   // APIC: C = 0 at rest (3 vec4/particle)
     m_cBuf = makeBuf(GLsizeiptr(cz.size()*sizeof(float)), cz.data(), GL_DYNAMIC_DRAW);
     auto zI = std::vector<int>(std::max({nU(),nV(),nW()}),0);
     m_sumU=makeBuf(nU()*sizeof(int),nullptr,GL_DYNAMIC_DRAW); m_wU=makeBuf(nU()*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
@@ -205,18 +206,18 @@ void TallCellFlip::seedParticles(){
     m_p1=makeBuf(nCells()*sizeof(float),nullptr,GL_DYNAMIC_DRAW);
     m_cellType=makeBuf(nCells()*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
     m_count=makeBuf(nCells()*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
-    // S2 reseeding : rang/cellule (nCells), listes deficit/surplus (cap = nP), 2 compteurs.
+    // reseeding: per-cell rank (nCells), deficit/surplus lists (cap = nP), 2 counters.
     m_rank   =makeBuf(nCells()*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
     m_deficit=makeBuf(std::max(1,m_nP)*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
     m_surplus=makeBuf(std::max(1,m_nP)*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
     m_rsCtr  =makeBuf(2*sizeof(int),nullptr,GL_DYNAMIC_DRAW);
-    m_surfBuf=makeBuf(m_nx*m_nz*sizeof(float),nullptr,GL_DYNAMIC_DRAW);   // C1 : surface SWE/colonne
+    m_surfBuf=makeBuf(m_nx*m_nz*sizeof(float),nullptr,GL_DYNAMIC_DRAW);   // SWE surface Y per column
     m_inflowBuf=makeBuf(2*std::max(m_nx,m_nz)*sizeof(float),nullptr,GL_DYNAMIC_DRAW);
     m_solidMask=makeBuf(nCells()*sizeof(int),solid.data(),GL_STATIC_DRAW);
     m_groundBuf=makeBuf(m_nx*m_nz*sizeof(float),ground.data(),GL_STATIC_DRAW);
 }
 
-// ---- un buffer int remis a zero par le shader clear ----
+// ---- clear an int buffer to zero via the clear shader ----
 static void clearInt(QOpenGLShaderProgram* prog, QOpenGLExtraFunctions* ef, GLuint buf, int count){
     prog->bind(); prog->setUniformValue("count",count);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,buf);
@@ -225,18 +226,18 @@ static void clearInt(QOpenGLShaderProgram* prog, QOpenGLExtraFunctions* ef, GLui
 
 void TallCellFlip::step(float dt){
     if(!m_ready) return;
-    QOpenGLExtraFunctions* ef = this; // (this hérite QOpenGLExtraFunctions)
-    // perf : FLUIDS_FLIP_PROFILE=1 -> glFinish + chrono (mesure le cout solveur GPU). ponytail:
-    // glFinish stalle le pipeline, donc reserve au profilage ; off en usage normal.
+    QOpenGLExtraFunctions* ef = this; // (this inherits QOpenGLExtraFunctions)
+    // ponytail: FLUIDS_FLIP_PROFILE=1 -> glFinish + timer (measures GPU solver cost).
+    // glFinish stalls the pipeline, so reserve for profiling; off in normal use.
     static bool prof = qEnvironmentVariable("FLUIDS_FLIP_PROFILE")=="1";
     static QElapsedTimer st; static double sacc=0; static int scnt=0;
     if(prof){ glFinish(); st.restart(); }
     const int gP=(m_nP+255)/256;
     const int gcx=(m_nx+7)/8, gcy=(m_ny+7)/8;
 
-    // Etape 2 : echantillonne l'onde SWE incidente le long du bord mer -> buffer (vitesse onshore,
-    // surface Y) par colonne. globalGridInfos doit etre frais (glwidget appelle syncFieldFromGPU
-    // avant la boucle de pas FLIP). Sample 2 cellules en retrait du mur (lecture stable).
+    // Sample the incoming SWE wave along the sea-side boundary -> buffer (onshore velocity,
+    // surface Y) per column. globalGridInfos must be fresh (glwidget calls syncFieldFromGPU
+    // before the FLIP step loop). Samples 2 cells back from the wall (stable reads).
     const bool inOn = (m_swe!=nullptr);
     if(inOn){
         std::vector<float> inflow(2*m_alongLen);
@@ -248,7 +249,7 @@ void TallCellFlip::step(float dt){
             else if(m_seaSide==2){ sx=m_origin.x()+(c+0.5f)*m_h;       sz=m_origin.z()+(b+0.5f)*m_h; }
             else                 { sx=m_origin.x()+(c+0.5f)*m_h;       sz=m_origin.z()+(m_nz-1-b+0.5f)*m_h; }
             QVector2D v = m_swe->getWaterVelocity(sx,sz);
-            float un = v.x()*m_onshore.x() + v.y()*m_onshore.z();   // composante vers la cote
+            float un = v.x()*m_onshore.x() + v.y()*m_onshore.z();   // onshore component
             float surfY = m_swe->getWaterHeight(sx,sz) + m_grid->getHeightAtPosition(sx,sz);
             inflow[2*c]=un; inflow[2*c+1]=surfY;
         }
@@ -257,7 +258,7 @@ void TallCellFlip::step(float dt){
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
     }
 
-    // C1 : surface SWE par colonne (Y monde) -> warm-start hydrostatique + gating de la gravite air.
+    // SWE surface per column (world Y) -> hydrostatic warm-start + air-gravity gating.
     if(inOn && m_hydro){
         std::vector<float> sf(m_nx*m_nz);
         for(int k=0;k<m_nz;k++) for(int i=0;i<m_nx;i++){
@@ -269,7 +270,7 @@ void TallCellFlip::step(float dt){
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
     }
 
-    // 0) clears + cellType = copie du masque solide (puis P2G y marque le fluide)
+    // 0) clears + cellType = copy of the solid mask (P2G then marks fluid cells)
     static QOpenGLShaderProgram* clr=nullptr;
     if(!clr) clr=makeCompute(":/flip_clear.comp");
     clearInt(clr,ef,m_sumU,nU()); clearInt(clr,ef,m_wU,nU());
@@ -292,11 +293,11 @@ void TallCellFlip::step(float dt){
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,6,m_sumW); ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,7,m_wW);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,8,m_cellType);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,9,m_count);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,10,m_cBuf);   // APIC : C (lecture)
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,10,m_cBuf);   // APIC: C matrix (read)
     ef->glDispatchCompute(gP,1,1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 2) normalize (u,v,w) : vel=sum/poids, orig=vel
+    // 2) normalize (u,v,w): vel=sum/weight, orig=vel
     auto normalize=[&](GLuint sum,GLuint w,GLuint vel,GLuint orig,int count){
         m_norm->bind(); m_norm->setUniformValue("faceCount",count);
         ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,sum); ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,w);
@@ -308,7 +309,7 @@ void TallCellFlip::step(float dt){
     normalize(m_sumW,m_wW,m_velW,m_origW,nW());
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 2b) C1/3.1 : gravite cote grille (faces v du bulk submerge) AVANT la projection (hydro on).
+    // 2b) grid-side gravity on v-faces of the submerged bulk BEFORE projection (hydro mode only).
     if(m_hydro){
         m_gravProg->bind();
         m_gravProg->setUniformValue("nx",m_nx); m_gravProg->setUniformValue("ny",m_ny); m_gravProg->setUniformValue("nz",m_nz);
@@ -333,7 +334,7 @@ void TallCellFlip::step(float dt){
     ef->glDispatchCompute(gcx,gcy,m_nz);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 4) Pression : Red-Black Gauss-Seidel in place sur m_p0 (2 dispatches/balayage, rouge puis noir).
+    // 4) Pressure: Red-Black Gauss-Seidel in-place on m_p0 (2 dispatches/sweep: red then black).
     m_jacobi->bind();
     m_jacobi->setUniformValue("nx",m_nx); m_jacobi->setUniformValue("ny",m_ny); m_jacobi->setUniformValue("nz",m_nz);
     m_jacobi->setUniformValue("h",m_h); m_jacobi->setUniformValue("omega",m_sor);
@@ -344,9 +345,9 @@ void TallCellFlip::step(float dt){
         ef->glDispatchCompute(gcx,gcy,m_nz);
         ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
-    GLuint pres=m_p0;  // pression finale
+    GLuint pres=m_p0;  // final pressure
 
-    // 5) soustraction du gradient (u,v,w)
+    // 5) subtract pressure gradient (u,v,w)
     auto subtract=[&](GLuint vel,int comp,int count){
         m_subtract->bind();
         m_subtract->setUniformValue("nx",m_nx); m_subtract->setUniformValue("ny",m_ny); m_subtract->setUniformValue("nz",m_nz);
@@ -358,9 +359,9 @@ void TallCellFlip::step(float dt){
     subtract(m_velU,0,nU()); subtract(m_velV,1,nV()); subtract(m_velW,2,nW());
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 5b) S1/2.1 : extrapolation de la vitesse projetee vers les faces d'air (flood-fill).
-    // valid = poids P2G (wU/wV/wW : >0 == face fluide). Donne une vitesse grille valide juste
-    // au-dessus de la surface -> supprime jitter/collage en G2P. Quelques balayages.
+    // 5b) Extrapolate the projected velocity into air faces (flood-fill).
+    // valid = P2G weight (wU/wV/wW: >0 means fluid face). Provides valid grid velocity just
+    // above the surface -> eliminates jitter/sticking in G2P. A few sweeps suffice.
     m_extrap->bind();
     m_extrap->setUniformValue("nx",m_nx); m_extrap->setUniformValue("ny",m_ny); m_extrap->setUniformValue("nz",m_nz);
     auto extrap=[&](GLuint vel,GLuint valid,int comp,int count){
@@ -373,13 +374,13 @@ void TallCellFlip::step(float dt){
         ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
 
-    // 6) G2P + gravite + advection
+    // 6) G2P + gravity + advection
     m_g2p->bind();
     m_g2p->setUniformValue("nx",m_nx); m_g2p->setUniformValue("ny",m_ny); m_g2p->setUniformValue("nz",m_nz);
     m_g2p->setUniformValue("nP",m_nP); m_g2p->setUniformValue("origin",m_origin); m_g2p->setUniformValue("h",m_h);
     m_g2p->setUniformValue("dt",dt); m_g2p->setUniformValue("flipness",m_flipness);
     m_g2p->setUniformValue("gravity",-9.81f); m_g2p->setUniformValue("maxSpeed",m_maxSpeed);
-    // Etape 2 : wavemaker SWE au bord mer (inflow de vitesse + rappel vers la surface incidente).
+    // SWE wavemaker at the sea-side boundary (velocity inflow + pull toward incident surface).
     m_g2p->setUniformValue("inOn",inOn?1:0); m_g2p->setUniformValue("seaSide",m_seaSide);
     m_g2p->setUniformValue("onshore",m_onshore); m_g2p->setUniformValue("inletBand",m_inletBand);
     m_g2p->setUniformValue("alongLen",m_alongLen);
@@ -391,13 +392,13 @@ void TallCellFlip::step(float dt){
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,6,m_velW); ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,7,m_origW);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,8,m_groundBuf);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,9,m_inflowBuf);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,10,m_cBuf);   // APIC : C (reconstruction)
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,11,m_surfBuf);// C1 : surface SWE/colonne
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,10,m_cBuf);   // APIC: C matrix (reconstruct)
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER,11,m_surfBuf);// SWE surface Y per column
     ef->glDispatchCompute(gP,1,1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 7) S2/2.4 reseeding (tous les m_reseedEvery pas) : deplace les particules en surplus vers les
-    // cellules fluides sous-peuplees. Utilise pcount (m_count) de ce pas. 4 phases barrierees.
+    // 7) reseeding (every m_reseedEvery steps): move surplus particles to under-populated fluid
+    // cells. Uses pcount (m_count) from this step. 4 barrier-separated phases.
     if(m_reseedEvery>0 && (m_stepCount % m_reseedEvery)==0){
         m_reseed->bind();
         m_reseed->setUniformValue("nx",m_nx); m_reseed->setUniformValue("ny",m_ny); m_reseed->setUniformValue("nz",m_nz);
@@ -430,13 +431,13 @@ void TallCellFlip::step(float dt){
 void TallCellFlip::ensureFbo(int w,int h){
     if(m_depthFbo && w==m_fboW && h==m_fboH) return;
     m_fboW=w; m_fboH=h;
-    m_halfW=std::max(1,w/2); m_halfH=std::max(1,h/2);   // Etape 3 : depth/thickness en demi-res
+    m_halfW=std::max(1,w/2); m_halfH=std::max(1,h/2);   // depth/thickness at half resolution
     const int hw=m_halfW, hh=m_halfH;
     if(!m_depthFbo){ glGenFramebuffers(1,&m_depthFbo); glGenFramebuffers(1,&m_thickFbo); glGenFramebuffers(1,&m_blurFbo);
                      glGenTextures(1,&m_depthTex); glGenTextures(1,&m_thickTex); glGenTextures(1,&m_depth2Tex); glGenRenderbuffers(1,&m_depthRb); }
     auto mkR32=[&](GLuint t){ glBindTexture(GL_TEXTURE_2D,t);
         glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,hw,hh,0,GL_RED,GL_FLOAT,nullptr);
-        // LINEAR : upsample lisse en demi-res + lissage des normales (Etape 3/4)
+        // LINEAR: smooth upsampling at half-res + smoothed normals in the surfacing pass
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE); };
     mkR32(m_depthTex); mkR32(m_depth2Tex);
@@ -463,13 +464,13 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
     static QElapsedTimer rt; static double racc=0; static int rcnt=0;
     if(prof){ glFinish(); rt.restart(); }
     ensureFbo(vpW,vpH);
-    const float pointScale = proj(1,1) * float(m_halfH);   // sprites en demi-res
+    const float pointScale = proj(1,1) * float(m_halfH);   // sprites in half-res space
     GLenum drawC0 = GL_COLOR_ATTACHMENT0;
 
     glBindVertexArray(m_renderVAO);
     glEnable(GL_PROGRAM_POINT_SIZE);
 
-    // --- PASSE 1 : depth (sphere la plus proche), DEMI-RES ---
+    // --- PASS 1: depth (nearest sphere), HALF-RES ---
     glBindFramebuffer(GL_FRAMEBUFFER,m_depthFbo);
     ef->glDrawBuffers(1,&drawC0);
     glViewport(0,0,m_halfW,m_halfH);
@@ -482,12 +483,12 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
     glEnableVertexAttribArray(0); glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)0);
     glDrawArrays(GL_POINTS,0,m_nP);
 
-    // --- PASSE 1b : lissage bilateral SEPARABLE de la depth (Etape 4), demi-res, sans depth-test.
-    // H : depthTex -> depth2Tex ; V : depth2Tex -> depthTex (resultat final lisse dans depthTex).
+    // --- PASS 1b: separable bilateral depth blur, half-res, no depth-test.
+    // H: depthTex -> depth2Tex; V: depth2Tex -> depthTex (final smoothed depth in depthTex).
     glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_BLEND);
     m_blurProg->bind();
-    // narrow-range : clamp serre (0.5*rayon) -> aplatit les bosses sphere-par-sphere mais garde les
-    // vraies vagues (amplitude >> rayon) ; itere H/V plusieurs fois pour lisser largement.
+    // narrow-range filter: tight clamp (0.5*radius) flattens per-sphere bumps while preserving
+    // real waves (amplitude >> radius); iterated H/V passes widen the smoothing footprint.
     static float smoothD = envF("FLUIDS_FLIP_SMOOTHD", 0.5f);
     static int   blurIters = envI("FLUIDS_FLIP_BLURITERS", 3);
     m_blurProg->setUniformValue("srcDepth",0);
@@ -501,11 +502,11 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
         glDrawArrays(GL_TRIANGLES,0,3);
     };
     for(int it=0; it<blurIters; ++it){
-        blur(m_depthTex, m_depth2Tex, 1.0f/float(m_halfW), 0.0f);  // H : depthTex -> depth2Tex
-        blur(m_depth2Tex, m_depthTex, 0.0f, 1.0f/float(m_halfH));  // V : depth2Tex -> depthTex
+        blur(m_depthTex, m_depth2Tex, 1.0f/float(m_halfW), 0.0f);  // H: depthTex -> depth2Tex
+        blur(m_depth2Tex, m_depthTex, 0.0f, 1.0f/float(m_halfH));  // V: depth2Tex -> depthTex
     }
 
-    // --- PASSE 2 : thickness (additif, sans depth), DEMI-RES ---
+    // --- PASS 2: thickness (additive, no depth test), HALF-RES ---
     glBindFramebuffer(GL_FRAMEBUFFER,m_thickFbo);
     ef->glDrawBuffers(1,&drawC0);
     glViewport(0,0,m_halfW,m_halfH);
@@ -519,7 +520,7 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
     glDrawArrays(GL_POINTS,0,m_nP);
     glDisableVertexAttribArray(0);
 
-    // --- PASSE 3 : surfacage compose sur la cible (default FBO) ---
+    // --- PASS 3: composite surfacing onto the target FBO ---
     glBindFramebuffer(GL_FRAMEBUFFER,targetFbo);
     glViewport(0,0,vpW,vpH);
     glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
@@ -531,7 +532,7 @@ void TallCellFlip::render(const QMatrix4x4& proj,const QMatrix4x4& view,const QV
     m_surfProg->setUniformValue("invView",view.inverted());
     m_surfProg->setUniformValue("camPos",camPos);
     m_surfProg->setUniformValue("proj00",proj(0,0)); m_surfProg->setUniformValue("proj11",proj(1,1));
-    m_surfProg->setUniformValue("invRes",QVector2D(1.0f/float(m_halfW),1.0f/float(m_halfH))); // texel demi-res
+    m_surfProg->setUniformValue("invRes",QVector2D(1.0f/float(m_halfW),1.0f/float(m_halfH))); // half-res texel size
     glDrawArrays(GL_TRIANGLES,0,3);
     m_surfProg->release();
 

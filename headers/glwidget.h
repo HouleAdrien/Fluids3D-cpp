@@ -41,8 +41,8 @@ public:
     // from FLUIDS_DEBUG_HEIGHT; this lets the UI toggle it live.
     void SetDebugHeight(bool b) { m_debugHeight = b; update(); }
 
-    // Tuning live des vagues / deferlement / rouleau (pilote par l'IHM). Memorise pour
-    // re-appliquer apres un RebuildMesh (qui recree swefluid), comme m_wavesEnabled.
+    // Live tuning of waves / breaking / roller (driven by the UI). Saved so it can be
+    // re-applied after a RebuildMesh (which recreates swefluid), like m_wavesEnabled.
     void SetWaveAmplitude(float v) { m_tuning.amplitude=v;   if(swefluid) swefluid->setWaveAmplitude(v); }
     void SetWaveFrequency(float v) { m_tuning.frequency=v;   if(swefluid) swefluid->setWaveFrequency(v); }
     void SetCrestLambda(float v)   { m_tuning.crestLambda=v; if(swefluid) swefluid->setCrestLambda(v); }
@@ -85,8 +85,8 @@ private:
     QOpenGLShaderProgram* m_sunProgram;
     QOpenGLShaderProgram* grid_program;
     QOpenGLShaderProgram* m_sphereProgram;
-    QOpenGLShaderProgram* m_rollerProgram = nullptr;  // U5/Phase3 : rouleau deferlant
-    QOpenGLShaderProgram* m_sprayProgram  = nullptr;  // §1B : spray (point sprites additifs)
+    QOpenGLShaderProgram* m_rollerProgram = nullptr;  // breaking-wave roller (whitewater)
+    QOpenGLShaderProgram* m_sprayProgram  = nullptr;  // spray (additive point sprites)
 
     int m_mvp_matrix_loc;
     int m_normal_matrix_loc;
@@ -115,8 +115,8 @@ private:
     static bool m_transparent;
 
     SWEFluid* swefluid = nullptr;
-    TallCellFlip* m_flip = nullptr;   // Mode B (Etape 0) : solveur volumetrique tall-cell+FLIP
-    bool m_flipSolo = true;           // Mode B : cacher l'eau planaire (FLUIDS_FLIP_KEEPOCEAN=1 -> les deux)
+    TallCellFlip* m_flip = nullptr;   // Mode B: tall-cell+FLIP volumetric solver
+    bool m_flipSolo = true;           // Mode B: hide planar water (FLUIDS_FLIP_KEEPOCEAN=1 shows both)
     WaterFrameBuffers* waterFrameBuffers = nullptr;
 
 
@@ -140,11 +140,11 @@ private:
     QVector3D rayEnd;
 
     float time = 0;
-    float simulationSpeed = 1.0f;  // Vitesse de simulation (0.0 - 10.0)
+    float simulationSpeed = 1.0f;  // Simulation speed multiplier (0.0 - 10.0)
 
-    // --- Mode capture (active par la var d'env FLUIDS_CAPTURE_DIR) ---
-    // Pose la camera sur plusieurs angles, sauve un PNG par tick, puis quitte l'app.
-    // Sert a inspecter la scene sans souris (ex: comparer parite CPU vs GPU).
+    // --- Capture mode (activated by the FLUIDS_CAPTURE_DIR env var) ---
+    // Orbits the camera through several angles, saves one PNG per tick, then quits.
+    // Useful for inspecting the scene without mouse interaction (e.g. comparing CPU vs GPU parity).
     QTimer* m_captureTimer = nullptr;
     QString m_captureDir;
     int m_captureShot = 0;
@@ -157,23 +157,23 @@ private:
     // so we run several per visible frame to get a sensible total simulated time per real second.
     // Tune up if wave motion feels slow; tune down if the surface explodes.
     // (Sphere physics no longer uses this — it gets one step with real dt per paint.)
-    int m_swSubSteps = 3;   // depuis le fix physique : dt ~ echelle CFL reelle (0.01), 3 sous-pas/frame suffisent
+    int m_swSubSteps = 3;   // since the physics fix: dt ~ real CFL scale (0.01), 3 sub-steps per frame is sufficient
 
-    // Tuning IHM des vagues/rouleau (defauts = ceux de SWEFluid). Re-applique apres RebuildMesh.
+    // UI tuning for waves/roller (defaults mirror SWEFluid). Re-applied after RebuildMesh.
     struct SweTuning {
         float amplitude = 5.0f, frequency = 0.8f, crestLambda = 45.0f, breakRatio = 3.5f;
         float sheetLead = 1.5f, sheetLaunch = 0.25f, sheetLife = 1.20f;
-        int   breakMode = 0;   // 0 = tube parametrique (Mode A), 1 = volumetrique (Mode B stub)
+        int   breakMode = 0;   // 0 = parametric tube (Mode A), 1 = volumetric (Mode B)
     } m_tuning;
-    void applyTuning();   // pousse m_tuning vers swefluid (apres un RebuildMesh)
-    void readTuning();    // amorce m_tuning depuis swefluid (capte les defauts/env au 1er init)
+    void applyTuning();   // push m_tuning into swefluid (after a RebuildMesh)
+    void readTuning();    // seed m_tuning from swefluid (captures defaults/env vars on first init)
 
-    // Paramètres de résolution de la grille
-    bool m_wavesEnabled = false;   // etat du batteur, re-applique apres RebuildMesh (nouvel objet)
-    bool m_debugHeight  = false;   // FLUIDS_DEBUG_HEIGHT=1 : heatmap d'amplitude des vagues
-    int  m_capSteps     = 40;      // FLUIDS_CAP_STEPS : pas de simu entre 2 images
-    int  m_capShots     = 16;      // FLUIDS_CAP_SHOTS : nombre d'images
-    bool m_capSeek      = false;   // FLUIDS_CAP_SEEK=1 : avance jusqu'au 1er deferlement
+    // Grid resolution parameters
+    bool m_wavesEnabled = false;   // wavemaker state; re-applied after RebuildMesh (new object)
+    bool m_debugHeight  = false;   // FLUIDS_DEBUG_HEIGHT=1: wave-amplitude heatmap overlay
+    int  m_capSteps     = 40;      // FLUIDS_CAP_STEPS: sim steps between captured frames
+    int  m_capShots     = 16;      // FLUIDS_CAP_SHOTS: total number of frames to capture
+    bool m_capSeek      = false;   // FLUIDS_CAP_SEEK=1: fast-forward to first breaking wave
     int currentResolutionWidth = 300;
     int currentResolutionDepth = 300;
     int currentGridSize = 200;
@@ -184,7 +184,7 @@ private:
     // - Physics (spheres): real-time dt per visible frame. With a 60 Hz paint cadence and correct
     //   semi-implicit Euler, this gives real Earth gravity at simulationSpeed = 1.0.
     // - Shader: arbitrary cosmetic time advance for the water surface dudv animation.
-    float getFluidDeltaTime() const   { return 0.01f * simulationSpeed; }   // CFL : dt < dx/sqrt(g*h) ~ 0.07 ; 0.01 garde de la marge
+    float getFluidDeltaTime() const   { return 0.01f * simulationSpeed; }   // CFL: dt < dx/sqrt(g*h) ~ 0.07; 0.01 keeps a safe margin
     float getPhysicsDeltaTime() const { return (1.0f / 60.0f) * simulationSpeed; }
     float getShaderDeltaTime() const  { return 0.05f * simulationSpeed; }
 

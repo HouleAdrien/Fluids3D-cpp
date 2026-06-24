@@ -10,8 +10,8 @@
 #include <array>
 #include <algorithm>
 
-// scatter.comp ecrit dans le VBO en supposant 16 floats serres / sommet, a ces offsets.
-// Ces asserts cassent la compilation si VertexData change de layout.
+// scatter.comp writes into the VBO assuming 16 tightly-packed floats per vertex at these offsets.
+// These asserts break compilation if VertexData changes layout.
 static_assert(sizeof(VertexData) == 16 * sizeof(float), "scatter.comp: VertexData doit faire 16 floats serres");
 static_assert(offsetof(VertexData, position)    ==  0, "scatter.comp offset");
 static_assert(offsetof(VertexData, normal)      == 12, "scatter.comp offset");
@@ -26,7 +26,7 @@ SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLB
     gridDepth = grid->gridDepth;
     gridWidth = grid->gridWidth;
     BaseWaterHeight =_BaseWaterHeight;
-    // Knobs de tuning sans recompiler (vagues / deferlement).
+    // Runtime tuning knobs (waves / breaking) — no recompile needed.
     bool ok = false;
     float v;
     v = qEnvironmentVariable("FLUIDS_VELCLAMP").toFloat(&ok); if (ok && v > 0) m_velClamp = v;
@@ -35,7 +35,7 @@ SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLB
     v = qEnvironmentVariable("FLUIDS_CRESTLAMBDA").toFloat(&ok); if (ok && v >= 0) m_crestLambda = v;
     v = qEnvironmentVariable("FLUIDS_BREAKRATIO").toFloat(&ok); if (ok && v > 0) m_breakDepthRatio = v;
     v = qEnvironmentVariable("FLUIDS_MAC").toFloat(&ok);       if (ok && v >= 0) m_macStrength = v;
-    // Knobs du rouleau deferlant (Thurey et al.) : pv/pm/tg + calibration de la nappe.
+    // Roller knobs (Thurey et al.): pv/pm/tg + sheet calibration.
     v = qEnvironmentVariable("FLUIDS_PV").toFloat(&ok);        if (ok && v >= 0) m_pv = v;
     v = qEnvironmentVariable("FLUIDS_PM").toFloat(&ok);        if (ok && v >= 0) m_pm = v;
     v = qEnvironmentVariable("FLUIDS_TG").toFloat(&ok);        if (ok && v >  0) m_tg = v;
@@ -53,14 +53,14 @@ SWEFluid::SWEFluid(GridGeometry* _grid,int _BaseWaterHeight) : indexBuf(QOpenGLB
 SWEFluid::~SWEFluid() {
     arrayBuf.destroy();
     indexBuf.destroy();
-    // Free GPU compute resources. Caller (cleanup/RebuildMesh) makes the context current.
+    // Free GPU compute resources. Caller (cleanup/RebuildMesh) must make the context current.
     delete m_advectProg;
     delete m_heightProg;
     delete m_velProg;
     delete m_normalProg;
     delete m_scatterProg;
-    delete m_foamProg;   // Layer 2
-    delete m_spongeProg; // couche absorbante
+    delete m_foamProg;   // advected foam field
+    delete m_spongeProg; // absorbing sponge layer
     if (m_gpuReady) {
         if (QOpenGLContext* ctx = QOpenGLContext::currentContext()) {
             QOpenGLExtraFunctions* ef = ctx->extraFunctions();
@@ -69,7 +69,7 @@ SWEFluid::~SWEFluid() {
             ef->glDeleteBuffers(1, &m_groundBuf);
             ef->glDeleteBuffers(1, &m_normalBuf);
             ef->glDeleteBuffers(1, &m_mapBuf);
-            ef->glDeleteBuffers(2, m_foamBuf);   // Layer 2
+            ef->glDeleteBuffers(2, m_foamBuf);   // advected foam field
         }
     }
 }
@@ -160,7 +160,7 @@ void SWEFluid::initGridGeometry() {
     indexBuf.bind();
     indexBuf.allocate(indices.data(), static_cast<int>(indices.size()) * sizeof(GLuint));
 
-    // Wavemaker entre par defaut depuis la mer (bord le plus profond). Le combo UI peut changer.
+    // Wavemaker defaults to the ocean border (lowest average elevation). The UI combo can override.
     currentBorder = detectOceanBorder();
 }
 
@@ -211,8 +211,8 @@ void SWEFluid::initCompute() {
     m_scatterProg= makeProg(":/scatter.comp");
     m_waveProg   = makeProg(":/wavemaker.comp");
     m_dissipProg = makeProg(":/break_dissipate.comp");
-    m_foamProg   = makeProg(":/foam.comp");   // Layer 2 : champ d'ecume advecte
-    m_spongeProg = makeProg(":/sponge.comp"); // couche absorbante (anti-drawback)
+    m_foamProg   = makeProg(":/foam.comp");   // advected foam field
+    m_spongeProg = makeProg(":/sponge.comp"); // absorbing sponge layer (anti-drawback)
     m_hCPU.resize(N); m_vCPU.resize(N * 2);
     ef->glGenBuffers(2, m_hBuf); ef->glGenBuffers(2, m_vBuf);
     for (int k = 0; k < 2; ++k) {
@@ -221,7 +221,7 @@ void SWEFluid::initCompute() {
         ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_vBuf[k]);
         ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*2*sizeof(float), nullptr, GL_DYNAMIC_DRAW);
     }
-    // U3: buffers intermediaires phi^ (forward) pour MacCormack.
+    // Intermediate phi^ (forward) buffers for MacCormack.
     ef->glGenBuffers(1, &m_hTmp);
     ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_hTmp);
     ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*sizeof(float),   nullptr, GL_DYNAMIC_DRAW);
@@ -229,7 +229,7 @@ void SWEFluid::initCompute() {
     ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_vTmp);
     ef->glBufferData(GL_SHADER_STORAGE_BUFFER, N*2*sizeof(float), nullptr, GL_DYNAMIC_DRAW);
 
-    // Layer 2 : ping-pong d'ecume, initialise a 0.
+    // Foam ping-pong buffers, initialized to 0.
     {
         std::vector<float> zeros(N, 0.0f);
         ef->glGenBuffers(2, m_foamBuf);
@@ -240,15 +240,15 @@ void SWEFluid::initCompute() {
     }
     ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    // --- Buffers statiques pour le zero-copy ---
+    // --- Static buffers for zero-copy ---
     m_vertexCount = static_cast<int>(vertices.size());
 
-    // groundHeight par cellule (bathymetrie, fixe)
+    // groundHeight per cell (bathymetry, fixed)
     std::vector<float> ground(N);
     for (int i = 0; i < N; ++i) ground[i] = globalGridInfos[i].groundHeight;
 
-    // cellToVertex : index du sommet dans le VBO, ou -1 si cellule seche OU bord fige
-    // (les bords ne sont jamais reecrits par le compute).
+    // cellToVertex: VBO vertex index for each cell, or -1 if dry OR a frozen border cell
+    // (border cells are never rewritten by the compute shader).
     std::vector<int> cellToVertex(N, -1);
     for (int z = 0; z < gridDepth; ++z) {
         for (int x = 0; x < gridWidth; ++x) {
@@ -272,7 +272,7 @@ void SWEFluid::initCompute() {
 
     ef->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     m_src = 0; m_gpuReady = true;
-    qDebug() << "GPU compute pret (zero-copy). Cellules:" << N << "Sommets:" << m_vertexCount;
+    qDebug() << "GPU compute ready (zero-copy). Cells:" << N << "Vertices:" << m_vertexCount;
 }
 
 void SWEFluid::uploadFieldsToGPU() {
@@ -309,14 +309,14 @@ void SWEFluid::readFieldsFromGPU() {
 
 void SWEFluid::shallowWaterStepGPU(float dt) {
     if (!m_gpuReady) initCompute();
-    m_lastDt = dt;   // U5: seuil de detection tH = pH*g*dt/dx (utilise dans scatter.comp)
+    m_lastDt = dt;   // detection threshold tH = pH*g*dt/dx used in scatter.comp
     QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
     const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
-    // Zero-copy : le champ reste sur le GPU entre les pas. On n'uploade que si le CPU
-    // l'a modifie (vague, courant, init), et on ne fait jamais de readback ici.
+    // Zero-copy: the field stays on the GPU between steps. Upload only when the CPU
+    // has modified it (wave, current, init); never readback here.
     if (m_fieldDirty) { uploadFieldsToGPU(); m_fieldDirty = false; }
     const int dst = 1 - m_src;
-    // 1) ADVECT forward (semi-lagrangien) : src -> tmp (phi^)
+    // 1) ADVECT forward (semi-Lagrangian): src -> tmp (phi^)
     m_advectProg->bind();
     m_advectProg->setUniformValue("gridWidth", gridWidth);
     m_advectProg->setUniformValue("gridDepth", gridDepth);
@@ -327,7 +327,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vTmp);
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    // 1b) MACCORMACK : (src, phi^) -> dst, corrige + limite la diffusion (U3, GPU-only).
+    // 1b) MACCORMACK: (src, phi^) -> dst, corrects and limits diffusion (GPU-only).
     m_macProg->bind();
     m_macProg->setUniformValue("gridWidth", gridWidth);
     m_macProg->setUniformValue("gridDepth", gridDepth);
@@ -342,7 +342,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     m_src = dst;
-    // 2) UPDATE_HEIGHT (sur place)
+    // 2) UPDATE_HEIGHT (in-place)
     m_heightProg->bind();
     m_heightProg->setUniformValue("gridWidth", gridWidth);
     m_heightProg->setUniformValue("gridDepth", gridDepth);
@@ -351,7 +351,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    // 3) UPDATE_VELOCITIES (sur place)
+    // 3) UPDATE_VELOCITIES (in-place)
     m_velProg->bind();
     m_velProg->setUniformValue("gridWidth", gridWidth);
     m_velProg->setUniformValue("gridDepth", gridDepth);
@@ -360,13 +360,13 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     m_velProg->setUniformValue("velClamp", m_velClamp);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);  // surface = h + ground
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);  // free surface = h + ground
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     m_velProg->release();
 
-    // 3b) DISSIPATION AU DEFERLEMENT (U5 §E) : retire de l'energie la ou ca deferle ->
-    // pas d'accumulation dans le bassin ferme, rivage moins sur-raide.
+    // 3b) BREAKING DISSIPATION: removes energy where breaking occurs ->
+    // prevents accumulation in the closed basin, reduces over-steepening at the shore.
     m_dissipProg->bind();
     m_dissipProg->setUniformValue("gridWidth", gridWidth);
     m_dissipProg->setUniformValue("gridDepth", gridDepth);
@@ -380,10 +380,10 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     m_dissipProg->release();
 
-    // 4) BATTEUR GPU : impose la surface sinusoidale sur la bande du bord mer, sur place.
-    // Tout sur le GPU -> pas de readback/re-upload CPU par sous-pas.
+    // 4) GPU WAVEMAKER: imposes sinusoidal surface on the ocean-border inlet band, in-place.
+    // Fully on GPU -> no CPU readback/re-upload per sub-step.
     if (currentEnabled) {
-        m_wavePhase += m_wavePhaseSpeed * dt;   // TEMPOREL : m_wavePhaseSpeed = omega (rad/s), decouple du nb de sous-pas
+        m_wavePhase += m_wavePhaseSpeed * dt;   // temporal: m_wavePhaseSpeed = omega (rad/s), decoupled from sub-step count
         const float eta = m_waveAmplitude * std::sin(m_wavePhase);
         m_waveProg->bind();
         m_waveProg->setUniformValue("gridWidth", gridWidth);
@@ -393,7 +393,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
         m_waveProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
         m_waveProg->setUniformValue("eta", eta);
         m_waveProg->setUniformValue("gravity", gravity);
-        // Modulation le long de la crete : front non uniforme -> deferlement localise (cf. wavemaker.comp).
+        // Along-crest modulation: non-uniform wave front -> localized breaking (see wavemaker.comp).
         const float crestK = m_crestLambda > 0.f ? 6.2831853f / m_crestLambda : 0.f;
         m_waveProg->setUniformValue("crestK", crestK);
         m_waveProg->setUniformValue("crestDrift", m_wavePhase * m_crestDriftSpd);
@@ -405,8 +405,8 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
         m_waveProg->release();
     }
 
-    // 4b) COUCHE ABSORBANTE : relache h/v vers le repos pres des bords non generateurs -> l'energie
-    // incidente sort au lieu de s'accumuler en seiche (sinon la mer se creuse et decouvre la plage).
+    // 4b) SPONGE LAYER: relaxes h/v toward rest near non-generating borders -> incident energy
+    // exits instead of accumulating as sloshing (otherwise the sea level drops and exposes the beach).
     {
         m_spongeProg->bind();
         m_spongeProg->setUniformValue("gridWidth", gridWidth);
@@ -424,7 +424,7 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
         m_spongeProg->release();
     }
 
-    // 5) ECUME (Layer 2) : advection + sources (deferlement/rivage) + decroissance. Ping-pong.
+    // 5) FOAM: advection + sources (breaking/shore) + decay. Ping-pong.
     {
         const int fdst = 1 - m_foamSrc;
         m_foamProg->bind();
@@ -446,11 +446,11 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
         m_foamProg->release();
         m_foamSrc = fdst;
     }
-    // Pas de readback : les donnees restent sur le GPU (zero-copy).
+    // No readback: data stays on the GPU (zero-copy).
 }
 
-// Calcule les normales puis ecrit le resultat directement dans le VBO dessine.
-// A appeler une fois par frame, apres la boucle de sous-pas. Aucune copie CPU.
+// Computes normals then writes the result directly into the drawn VBO.
+// Call once per frame, after the sub-step loop. No CPU copy involved.
 void SWEFluid::updateDrawBufferGPU() {
     if (!m_gpuReady) return;
     QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
@@ -465,7 +465,7 @@ void SWEFluid::updateDrawBufferGPU() {
     ef->glDispatchCompute(gx, gy, 1);
     ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    // 2) Scatter : ecrit pos.y / normal / waterHeight / velocity / fluidHeight dans le VBO
+    // 2) Scatter: writes pos.y / normal / waterHeight / velocity / fluidHeight into the VBO
     m_scatterProg->bind();
     m_scatterProg->setUniformValue("gridWidth", gridWidth);
     m_scatterProg->setUniformValue("gridDepth", gridDepth);
@@ -478,24 +478,24 @@ void SWEFluid::updateDrawBufferGPU() {
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_normalBuf);
     ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_mapBuf);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, arrayBuf.bufferId());  // SSBO == VBO
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_foamBuf[m_foamSrc]); // Layer 2 : ecume
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, arrayBuf.bufferId());  // SSBO bound as VBO (zero-copy)
+    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_foamBuf[m_foamSrc]); // foam field
     ef->glDispatchCompute(gx, gy, 1);
     m_scatterProg->release();
-    // Le VBO va etre lu comme attributs de sommets au prochain dessin.
+    // The VBO will be read as vertex attributes on the next draw call.
     ef->glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
 }
 
-// Readback du champ GPU vers globalGridInfos, pour les consommateurs CPU (spheres,
-// courant). Couteux : a n'appeler que lorsque c'est necessaire.
+// Readback from GPU field to globalGridInfos, for CPU consumers (spheres, current).
+// Expensive: call only when necessary.
 void SWEFluid::syncFieldFromGPU() {
     if (!m_gpuReady) return;
     readFieldsFromGPU();
 }
 
 void SWEFluid::ShallowWaterStep(float dt) {
-    // Zero-copy GPU : 3 passes SWE + batteur (wavemaker.comp) restent sur le GPU. Le VBO
-    // dessine est recrit 1x/frame par updateDrawBufferGPU() (normals + scatter).
+    // Zero-copy GPU: 3 SWE passes + wavemaker (wavemaker.comp) stay on the GPU. The drawn VBO
+    // is rewritten once per frame by updateDrawBufferGPU() (normals + scatter).
     shallowWaterStepGPU(dt);
 }
 
@@ -574,7 +574,7 @@ void SWEFluid::setWaterHeightAt(int x, int z, double height) {
 
     cell.waterHeight += height;
     cell.position.setY(cell.groundHeight + cell.waterHeight);
-    m_fieldDirty = true;   // GPU: re-uploader le champ modifie au prochain pas
+    m_fieldDirty = true;   // GPU: re-upload the modified field on the next step
 
     const int vertexIndex = vertexIndexMap[x][z];
     if (vertexIndex != -1) {
@@ -593,7 +593,7 @@ void SWEFluid::SetCurrentBorder(Border border) {
 }
 
 
-// Bord de plus faible elevation moyenne = la mer (sens "directed by depth").
+// Border with the lowest average elevation = ocean ("directed by depth").
 Border SWEFluid::detectOceanBorder() const {
     double n = 0, s = 0, w = 0, e = 0;
     for (int x = 0; x < gridWidth; ++x) {
@@ -612,30 +612,30 @@ Border SWEFluid::detectOceanBorder() const {
 }
 
 QString SWEFluid::fieldStats() {
-    syncFieldFromGPU();   // refleter l'etat GPU courant sur globalGridInfos
+    syncFieldFromGPU();   // reflect current GPU state into globalGridInfos
     float sMin = 1e9f, sMax = -1e9f, vMax = 0.0f, maxWaveH = 0.0f, maxBI = 0.0f;
     const float base = static_cast<float>(BaseWaterHeight);
     for (const auto& c : globalGridInfos) {
-        if (c.waterHeight <= 1e-3f) continue;   // ignorer les cellules seches
+        if (c.waterHeight <= 1e-3f) continue;   // skip dry cells
         sMin = std::min(sMin, c.fluidHeight);
         sMax = std::max(sMax, c.fluidHeight);
         vMax = std::max(vMax, c.velocity.length());
-        const float wh = c.fluidHeight - base;          // crete au-dessus du repos
-        const float sd = base - c.groundHeight;          // profondeur au repos
+        const float wh = c.fluidHeight - base;          // crest above still-water level
+        const float sd = base - c.groundHeight;          // still-water depth
         if (wh > 0.0f) { maxWaveH = std::max(maxWaveH, wh); if (sd > 0.05f) maxBI = std::max(maxBI, wh/sd); }
     }
-    // BI = breaker index max (waveH/stillDepth). Deferle si BI > 1/ratio.
+    // BI = max breaker index (waveH/stillDepth). Breaks when BI > 1/ratio.
     return QString("surf[%1..%2] dev=%3 vmax=%4 maxWaveH=%5 maxBI=%6")
         .arg(sMin, 0, 'f', 2).arg(sMax, 0, 'f', 2).arg(sMax - sMin, 0, 'f', 2)
         .arg(vMax, 0, 'f', 2).arg(maxWaveH, 0, 'f', 2).arg(maxBI, 0, 'f', 2);
 }
 
-// ===== U5/Phase3 : rouleau deferlant =========================================================
-// Meme critere de front que scatter.comp (Eq.4 + depth-limited), evalue sur le champ CPU
-// (rafraichi par syncFieldFromGPU dans updateBreakingWaves).
+// ===== Breaking roller ===========================================================================
+// Same front criterion as scatter.comp (Eq.4 + depth-limited), evaluated on the CPU field
+// (refreshed by syncFieldFromGPU in updateBreakingWaves).
 bool SWEFluid::detectFrontCPU(int i, int j) const {
     if (i < 1 || i >= gridWidth-1 || j < 1 || j >= gridDepth-1) return false;
-    // Exclut la bande du batteur (surface imposee, pas un vrai deferlement).
+    // Exclude the wavemaker inlet band (imposed surface, not real breaking).
     const int d = m_waveInletDepth;
     const bool inInlet =
         (currentBorder == Border::North && j < d)             ||
@@ -644,7 +644,7 @@ bool SWEFluid::detectFrontCPU(int i, int j) const {
         (currentBorder == Border::East  && i >= gridWidth - d);
     if (inInlet) return false;
     const VertexData& c = globalGridInfos[idx(i,j)];
-    if (c.waterHeight <= 1e-3f) return false;                 // cellule seche
+    if (c.waterHeight <= 1e-3f) return false;                 // dry cell
     const float fxp = globalGridInfos[idx(i+1,j)].fluidHeight;
     const float fxm = globalGridInfos[idx(i-1,j)].fluidHeight;
     const float fzp = globalGridInfos[idx(i,j+1)].fluidHeight;
@@ -653,20 +653,20 @@ bool SWEFluid::detectFrontCPU(int i, int j) const {
     const float stillDepth = static_cast<float>(BaseWaterHeight) - c.groundHeight;
     const float waveH      = c.fluidHeight - static_cast<float>(BaseWaterHeight);
     const bool advancing   = QVector2D::dotProduct(gradH, c.velocity) < 0.0f;
-    // Breaker index bathymetrique (meme critere physique que scatter.comp).
+    // Bathymetric breaker index (same physical criterion as scatter.comp).
     return waveH > 0.0f && advancing && (stillDepth < m_breakDepthRatio * waveH);
 }
 
-// ===== Rouleau deferlant facon Thurey/Muller-Fischer/Schirm/Gross 2007 ========================
-// Pipeline (1x/frame) :
-//   updateWaveLines()  §4  : detecte les fronts, chaine/resample des polylignes de crete et les
-//                            PERSISTE d'une frame a l'autre (id stable) ;
-//   emitAndIntegrate() §5  : emet une rangee de particules tous les t_g (Eq.9 us=(1+pv*g*(H-Hi))*ul),
-//                            integre chaque particule en Euler sous gravite, gere duree de vie+collision ;
-//   buildRollerMesh()  §6  : construit la nappe (epaisseur x'=x+pm*n, normales lissees, UV mousse).
-// Tout est CPU (le papier tournait mono-thread CPU) ; seule la detection s'appuie sur le champ GPU.
+// ===== Breaking roller after Thurey/Muller-Fischer/Schirm/Gross 2007 =========================
+// Pipeline (once per frame):
+//   updateWaveLines()  : detects fronts, chains/resamples crest polylines and PERSISTS them
+//                        across frames (stable identity);
+//   emitAndIntegrate() : emits a row of particles every t_g (Eq.9 us=(1+pv*g*(H-Hi))*ul),
+//                        integrates each particle under gravity with Euler, handles lifetime+collision;
+//   buildRollerMesh()  : builds the sheet mesh (thickness x'=x+pm*n, smooth normals, foam UV).
+// Entirely CPU (the paper ran single-threaded CPU); only the front detection reads from the GPU field.
 
-// Hauteur de surface fluide, interpolation bilineaire en coord grille (pour la collision nappe/eau).
+// Bilinear interpolation of the fluid surface height in grid coordinates (for sheet/water collision).
 float SWEFluid::fluidAtGrid(float gx, float gz) const {
     const float base = static_cast<float>(BaseWaterHeight);
     int i0 = int(std::floor(gx)), j0 = int(std::floor(gz));
@@ -684,24 +684,24 @@ void SWEFluid::updateBreakingWaves(float dtSim) {
     m_rollerVertCount = 0;
     auto clearSpray = [&]{ m_spray.clear(); m_sprayVerts.clear(); m_sprayVertCount = 0; };
     if (!m_breakingEnabled || !currentEnabled) { m_lines.clear(); clearSpray(); return; }
-    // §0 : Mode B (volumetrique) pas encore implemente -> stub no-op (aucun rouleau dessine).
+    // Mode B (volumetric) not yet implemented -> stub no-op (no roller drawn).
     if (m_breakMode == BreakMode::TallCellFlip) { m_lines.clear(); clearSpray(); return; }
-    // dtSim = temps sim REEL ecoule depuis le dernier appel (= nbPas * dtSWE), fixe par
-    // l'appelant. C'est lui qui fait suivre la nappe au front (et non un dt invente).
+    // dtSim = real sim time elapsed since the last call (= nSteps * dtSWE), set by the caller.
+    // This is what keeps the sheet tracking the front (rather than an invented dt).
     m_dtSim = dtSim > 0.f ? dtSim : m_dtSim;
     syncFieldFromGPU();          // ramene h / vitesse / fluidHeight sur le CPU (1x / frame)
     m_impacted = false;
     updateWaveLines();           // §4 : detecte + persiste les polylignes de crete
-    // §1A : avance le stade de chaque ligne (round->breaking pendant qu'elle est redetectee) et
-    // tue celles non redetectees depuis trop longtemps (la collapse est geree dans le maillage
-    // via unmatchedT). C'est ce qui remplace le cycle de vie des particules de l'ancien emit.
+    // Advance the break stage of each line (round->breaking while re-detected) and
+    // kill lines that have not been re-detected for too long (collapse is handled in the mesh
+    // via unmatchedT).
     const float deathT = std::max(m_sheetLife, 0.10f);
     for (auto& L : m_lines)
         if (L.matched) L.breakStage = std::min(1.0f, L.breakStage + m_dtSim / std::max(m_sheetLife, 0.05f));
     m_lines.erase(std::remove_if(m_lines.begin(), m_lines.end(),
         [&](const WaveLine& L){ return L.unmatchedT > deathT; }), m_lines.end());
-    buildRollerMesh();           // §1A : tube parametrique surplombant (emet aussi le spray a la levre)
-    updateSpray();               // §1B : integre + tue les gouttelettes, remplit le maillage point-sprite
+    buildRollerMesh();           // parametric overhanging tube (also emits spray at the lip)
+    updateSpray();               // integrate + kill droplets, fill the point-sprite mesh
     if (m_impacted) m_fieldDirty = true;
     m_rollerVertCount = static_cast<int>(m_rollerVerts.size());
     QVector3D c(0,0,0);
@@ -709,8 +709,8 @@ void SWEFluid::updateBreakingWaves(float dtSim) {
     if (m_rollerVertCount > 0) m_rollerCentroid = c / float(m_rollerVertCount);
 }
 
-// Couplage retour a l'impact (Thurey §5) : H(x)-=pm, +pm/8 a chacun des 8 voisins -> conserve
-// le volume. Applique a globalGridInfos.waterHeight (ne creuse jamais sous la bathymetrie).
+// Back-coupling on impact (Thurey §5): H(x)-=pm, +pm/8 to each of the 8 neighbors -> conserves
+// volume. Applied to globalGridInfos.waterHeight (never digs below bathymetry).
 void SWEFluid::recordImpact(float gx, float gz) {
     if (m_coupleGain <= 0.f) return;
     int i = int(std::lround(gx)), j = int(std::lround(gz));
@@ -727,13 +727,13 @@ void SWEFluid::recordImpact(float gx, float gz) {
     m_impacted = true;
 }
 
-// --- §4 : detection + chainage + resample + PERSISTANCE des lignes de crete ------------------
+// --- Detection + chaining + resample + PERSISTENCE of crest lines ---------------------------
 void SWEFluid::updateWaveLines() {
     auto cellPos = [&](int c){ return QVector2D(float(c % gridWidth), float(c / gridWidth)); };
     auto fwdOf   = [&](int c){ QVector2D v = globalGridInfos[c].velocity; float l = v.length();
                                return l > 1e-6f ? v / l : QVector2D(1.f, 0.f); };
 
-    // §4.1 cellules de crete : front dont la cellule devant (sens du courant) n'est plus un front.
+    // Crest cells: front cells whose forward neighbor (in the flow direction) is no longer a front.
     std::vector<int> cells;
     for (int j = 1; j < gridDepth-1; ++j)
         for (int i = 1; i < gridWidth-1; ++i) {
@@ -744,11 +744,11 @@ void SWEFluid::updateWaveLines() {
             cells.push_back(idx(i,j));
         }
     if (int(cells.size()) > m_rollerCap) {
-        qDebug() << "[ROLLER] trop de fronts:" << cells.size() << "-> tronque a" << m_rollerCap;
+        qDebug() << "[ROLLER] too many fronts:" << cells.size() << "-> truncated to" << m_rollerCap;
         cells.resize(m_rollerCap);
     }
 
-    // §4.2 chainage glouton en polylignes le long de la tangente a la crete t=(g2,-g1).
+    // Greedy chaining into polylines along the crest tangent t=(-g2, g1).
     std::vector<std::vector<int>> raw;
     if (!cells.empty()) {
         std::vector<char> used(static_cast<size_t>(gridWidth) * gridDepth, 0);
@@ -765,7 +765,7 @@ void SWEFluid::updateWaveLines() {
                 int cur = start; QVector2D tprev(0.f,0.f);
                 for (int step = 0; step < 4096; ++step) {
                     QVector2D f = fwdOf(cur);
-                    QVector2D t(-f.y(), f.x());        // tangente a la crete
+                    QVector2D t(-f.y(), f.x());        // crest tangent
                     if (dir == 1) t = -t;
                     if (tprev.lengthSquared() > 0.f) t = (t + tprev*2.f).normalized();
                     int nxt = findNear(cellPos(cur) + t*2.0f, 5.0f);
@@ -779,8 +779,8 @@ void SWEFluid::updateWaveLines() {
         }
     }
 
-    // §4.3 polyligne brute -> polyligne resamplee a pas ~constant, bornee a m_sheetColsCap points
-    // (assez pour la connectivite par point sans exploser le maillage sur une longue crete).
+    // Raw polyline -> resampled polyline at ~constant step, capped at m_sheetColsCap points
+    // (enough for per-point connectivity without exploding the mesh on a long crest).
     struct PU { QVector2D p, ul; };
     auto resample = [&](const std::vector<int>& rc)->std::vector<PU>{
         std::vector<PU> src; src.reserve(rc.size());
@@ -807,10 +807,10 @@ void SWEFluid::updateWaveLines() {
         return out;
     };
 
-    // §4.4 persistance : on rattache chaque polyligne detectee a la ligne existante la plus
-    // proche (meme breaker = meme id), puis on REPOSITIONNE ses points sur le front detecte en
-    // CONSERVANT leurs trainees de particules (les points "glissent" avec la vague). Croissance/
-    // decroissance aux extremites = insertion/suppression de points (-> connection shapes du papier).
+    // Persistence: match each detected polyline to the nearest existing line (same breaker = same id),
+    // then REPOSITION its points on the detected front while PRESERVING their particle trails
+    // (points "slide" with the wave). Growth/shrinkage at the ends = point insertion/removal
+    // (-> connection shapes from the paper).
     auto centroidPU  = [&](const std::vector<PU>& p){
         QVector2D s(0,0); for (auto& q:p) s += q.p; return p.empty()? s : s/float(p.size()); };
     auto centroidPts = [&](const std::vector<LinePt>& p){
@@ -822,7 +822,7 @@ void SWEFluid::updateWaveLines() {
             if (rev < keep) std::reverse(F.begin(), F.end());
         }
         int K = int(L.pts.size()), M = int(F.size());
-        for (int i = 0; i < std::min(K,M); ++i) { L.pts[i].p = F[i].p; L.pts[i].ul = F[i].ul; } // garde trail
+        for (int i = 0; i < std::min(K,M); ++i) { L.pts[i].p = F[i].p; L.pts[i].ul = F[i].ul; } // preserve trail
         if (M > K) for (int i = K; i < M; ++i) { LinePt np; np.p=F[i].p; np.ul=F[i].ul; L.pts.push_back(std::move(np)); }
         else if (M < K) L.pts.erase(L.pts.begin()+M, L.pts.end());
         L.matched = true;
@@ -847,19 +847,19 @@ void SWEFluid::updateWaveLines() {
         }
     }
 
-    // §B/Fig4 : ADVECTION des lignes non redetectees cette frame. Au lieu de les laisser mourir
-    // (-> rouleau clignotant a chaque trou de detection), on les fait avancer a la vitesse du front
-    // (u_l brut) pendant une fenetre de grace (m_sheetGrace). C'est la "forward projection" du papier.
+    // ADVECTION of lines not re-detected this frame. Instead of killing them immediately
+    // (-> flickering roller at every detection gap), advance them at the front velocity
+    // (raw u_l) during a grace window (m_sheetGrace). This is the "forward projection" from the paper (Fig.4).
     for (auto& L : m_lines) {
         if (L.matched) { L.unmatchedT = 0.f; continue; }
         L.unmatchedT += m_dtSim;
-        for (auto& pt : L.pts) pt.p += pt.ul * m_dtSim;   // u_l = vitesse du front (sens de la vague)
+        for (auto& pt : L.pts) pt.p += pt.ul * m_dtSim;   // u_l = front velocity (wave propagation direction)
     }
 }
 
-// --- §5 : emission (Eq.9) + integration Euler sous gravite + duree de vie + collision --------
-// Chaque point de crete porte une trainee de particules. Sous-pas en temps SIM (h<=t_g) pour
-// que la densite de la nappe soit independante de la cadence d'appel (capture 40 pas vs live 8).
+// --- Emission (Eq.9) + Euler integration under gravity + lifetime + collision ----------------
+// Each crest point carries a trail of particles. Sub-stepped in sim time (h<=t_g) so that
+// sheet density is independent of the call rate (capture: 40 steps vs live: 8).
 void SWEFluid::emitAndIntegrate() {
     const float base = static_cast<float>(BaseWaterHeight);
     const float g    = 9.81f;                       // magnitude (Eq.9)
@@ -867,10 +867,10 @@ void SWEFluid::emitAndIntegrate() {
     const float h    = m_dtSim / float(nsub);       // sous-pas <= t_g
 
     for (auto& L : m_lines) {
-        // Emet tant que la ligne est redetectee OU advectee dans la fenetre de grace (#2).
+        // Emit while the line is re-detected OR being advected within the grace window.
         const bool emitting = (L.matched || L.unmatchedT < m_sheetGrace) && L.pts.size() >= 2;
         for (int sub = 0; sub < nsub; ++sub) {
-            // -- emission : une particule par point de crete tous les t_g (en temps sim) --
+            // -- emission: one particle per crest point every t_g (in sim time) --
             if (emitting) {
                 L.emitAccum += h;
                 if (L.emitAccum >= m_tg) {
@@ -878,22 +878,22 @@ void SWEFluid::emitAndIntegrate() {
                     for (auto& pt : L.pts) {
                         float H = fluidAtGrid(pt.p.x(), pt.p.y());
                         float waveH = std::max(H - base, 0.f);
-                        // u_l (vitesse fluide) pointe deja vers l'aval = le SENS DE LA VAGUE
-                        // (cf. update_velocities : v += gravity*grad(surf), gravity<0 -> descente).
-                        // m_sheetLead > 1 : la nappe se jette PLUS VITE que la crete -> elle la
-                        // devance (lip vers l'avant) au lieu de trainer derriere (ce qui donnait
-                        // l'impression d'aller a contre-sens). Eq.9 : x (1+pv*g*(H-Hi)).
+                        // u_l (fluid velocity) already points downwave = WAVE PROPAGATION DIRECTION
+                        // (see update_velocities: v += gravity*grad(surf), gravity<0 -> downslope).
+                        // m_sheetLead > 1: the sheet moves FASTER than the crest -> it projects
+                        // forward (lip ahead) instead of lagging behind (which looked counter-directional).
+                        // Eq.9: x (1+pv*g*(H-Hi)).
                         QVector2D us = pt.ul * m_sheetLead * (1.0f + m_pv * g * waveH);
                         Particle q;
                         QVector2D pos2 = pt.p - us * m_tg;     // recule de t_g*us -> recouvre la surface
                         q.pos = QVector3D(pos2.x(), H, pos2.y());
-                        // lancement : horizontal (us) + elan vertical -> arc plongeant (curl).
+                        // launch: horizontal (us) + vertical impulse -> plunging arc (curl).
                         q.vel = QVector3D(us.x(), m_sheetLaunch * us.length(), us.y());
                         pt.trail.push_front(q);
                     }
                 }
             }
-            // -- integration Euler (v += g*h ; x += v*h) + collision avec la surface SWE --
+            // -- Euler integration (v += g*h; x += v*h) + collision with SWE surface --
             for (auto& pt : L.pts)
                 for (auto& q : pt.trail) {
                     if (q.landed) continue;
@@ -901,23 +901,23 @@ void SWEFluid::emitAndIntegrate() {
                     q.vel.setY(q.vel.y() + m_sheetG * h);
                     q.pos += q.vel * h;
                     float surf = fluidAtGrid(q.pos.x(), q.pos.z());
-                    if (q.pos.y() <= surf) {                  // absorbee par l'eau -> ecume + couplage
+                    if (q.pos.y() <= surf) {                  // absorbed by water -> foam + coupling
                         q.pos.setY(surf); q.landed = true;
                         recordImpact(q.pos.x(), q.pos.z());
-                    } else if (q.pos.y() > base + 18.f) {     // garde-fou anti-fragment flottant
-                        q.landed = true;                      // (pic de vitesse) : on la retire, sans impact
+                    } else if (q.pos.y() > base + 18.f) {     // guard against floating fragments
+                        q.landed = true;                      // (velocity spike): discard without impact
                     }
                 }
-            // -- purge : retire les particules absorbees ou trop vieilles (garde la nappe nette,
-            //    pas de "slab" plat colle a la surface). Trainees de longueurs differentes entre
-            //    points voisins = connection shapes naturelles. --
+            // -- purge: remove absorbed or expired particles (keeps the sheet clean,
+            //    no flat "slab" glued to the surface). Trails of different lengths between
+            //    neighboring points = natural connection shapes. --
             for (auto& pt : L.pts)
                 pt.trail.erase(std::remove_if(pt.trail.begin(), pt.trail.end(),
                     [&](const Particle& q){ return q.landed || q.age > m_sheetLife; }), pt.trail.end());
         }
     }
-    // -- supprime les lignes hors grace dont toutes les trainees sont vides (matched ou advectee
-    //    en grace = on garde ; la mort n'arrive qu'apres expiration de la grace ET trainees vides) --
+    // -- remove lines past their grace period with all trails empty (matched or in-grace = keep;
+    //    death only after grace expiry AND all trails empty) --
     m_lines.erase(std::remove_if(m_lines.begin(), m_lines.end(), [&](const WaveLine& L){
         if (L.unmatchedT < m_sheetGrace) return false;
         for (auto& pt : L.pts) if (!pt.trail.empty()) return false;
@@ -925,14 +925,14 @@ void SWEFluid::emitAndIntegrate() {
     }), m_lines.end());
 }
 
-// --- §1A : maillage du TUBE PARAMETRIQUE. Par segment de crete on balaie une SECTION
-// TRANSVERSALE explicite (plan vertical avance/haut), qui peut SURPLOMBER : un arc de cercle
-// partant du sommet de crete, jete vers l'avant, par-dessus, puis replongeant -> multivalue en
-// Y = vrai tube qui s'enroule (impossible avec une parabole balistique ou un heightfield).
-//   - phimax (extension angulaire = ampleur du surplomb) <- breakStage (round->breaking) x Avance.
-//   - R (taille du curl)         <- waveH x Hauteur, retreci par la collapse (unmatchedT).
-// UV.u = position le long de la crete, UV.v = tau (0=crete .. 1=lip) -> mousse au lip (cf. fshader).
-// Epaisseur : double-face decalee de -n*thick.
+// --- Parametric tube mesh. For each crest segment, a cross-section is swept in the local
+// vertical plane (forward/up), which can OVERHANG: a circular arc starting from the crest
+// top, projected forward, over, then plunging back -> multi-valued in Y = a true rolling tube
+// (impossible with a ballistic parabola or a height field).
+//   - phimax (angular extent = overhang amount) <- breakStage (round->breaking) x Lead.
+//   - R (curl size)              <- waveH, shrunk by collapse (unmatchedT).
+// UV.u = position along crest, UV.v = tau (0=crest .. 1=lip) -> foam at lip (see fshader).
+// Thickness: double-sided offset by -n*thick.
 void SWEFluid::buildRollerMesh() {
     auto push = [&](const QVector3D& p, const QVector3D& n, float u, float v){
         m_rollerVerts.push_back({p.x(),p.y(),p.z(), n.x(),n.y(),n.z(), u, v});
@@ -940,9 +940,9 @@ void SWEFluid::buildRollerMesh() {
     const float PI     = 3.14159265f;
     const float base   = static_cast<float>(BaseWaterHeight);
     const float deathT = std::max(m_sheetLife, 0.10f);
-    const float TH0    = 0.75f*PI;                    // 135 deg : depart crete, jet avant+haut
+    const float TH0    = 0.75f*PI;                    // 135 deg: start at crest, jet forward+up
     const float cT0 = std::cos(TH0), sT0 = std::sin(TH0);
-    const int   NS  = 12;                             // pas le long de l'arc (resolution du curl)
+    const int   NS  = 12;                             // steps along the arc (curl resolution)
     const QVector3D up(0,1,0);
 
     // Section dans le plan local (X=avance, Y=haut), origine = sommet de crete. tau in [0,1].
@@ -958,12 +958,12 @@ void SWEFluid::buildRollerMesh() {
         const float stage    = std::max(L.breakStage, 0.02f);
         const float roundPhi = 0.25f*PI;                                // crete a peine bombee
         const float fullPhi  = std::clamp(m_sheetLead, 0.4f, 2.6f)*PI;  // ~270deg a Avance=1.5 -> curl complet
-        // Enroulement plus franc : rampe en sqrt(stage) -> la levre passe la verticale des un stage
-        // MODERE et forme un vrai tube (barrel), au lieu de la nappe qui se contente de se dresser
-        // (probleme "sheet stands up"). Les stades faibles restent peu bombes (sqrt(0.02)~=0.14).
+        // Stronger curl: ramp in sqrt(stage) -> the lip passes vertical at a MODERATE stage
+        // and forms a true tube (barrel), instead of the sheet merely standing up.
+        // Low stages remain gently domed (sqrt(0.02)~=0.14).
         const float phimax   = roundPhi + std::sqrt(stage)*(fullPhi - roundPhi);
 
-        // Repere par point : origine monde (sur la surface), avance f (XZ), rayon du curl.
+        // Per-point frame: world origin (on the surface), forward direction f (XZ), curl radius.
         struct PP { QVector3D o, f; float R, uln; };
         std::vector<PP> pp(K);
         for (int k = 0; k < K; ++k) {
@@ -980,11 +980,11 @@ void SWEFluid::buildRollerMesh() {
             return pp[k].o + pp[k].f*c.x() + up*c.y();
         };
 
-        // §1B : spray a la levre. Quand le tube s'enroule (stage>0.5), la levre (W(.,1)) qui plonge
-        // projette des gouttelettes vers l'avant. On emet ~1 point/2 cellules de crete, throttle par
-        // frand (densite stable, count borne par m_sprayCap). Vitesse = avance levre + scatter.
-        // Emission a la levre, CADENCEE EN TEMPS (∝ dtSim) -> densite identique en capture (1 appel,
-        // grand dt) et en live (60 appels/s, petit dt). ~22 gouttelettes/s/point, x stage.
+        // Spray at the lip. When the tube is rolling (stage>0.3), the plunging lip (W(.,1))
+        // projects droplets forward. Emit ~1 per 2 crest cells, throttled by frand
+        // (stable density, count bounded by m_sprayCap). Speed = lip advance + scatter.
+        // Time-cadenced emission (proportional to dtSim) -> same density in capture (1 call,
+        // large dt) and live (60 calls/s, small dt). ~22 droplets/s/point x stage.
         if (stage > 0.3f) {
             const float perPt = 22.0f * m_dtSim * stage;   // nb attendu / point / appel
             for (int k = 0; k < K; ++k) {
@@ -1003,10 +1003,10 @@ void SWEFluid::buildRollerMesh() {
                 QVector3D a0=W(k,t0), a1=W(k,t1), b0=W(k+1,t0), b1=W(k+1,t1);
                 QVector3D nrm = QVector3D::crossProduct(a1-a0, b0-a0);
                 if (nrm.lengthSquared() < 1e-8f) nrm = up; else nrm.normalize();
-                // face exterieure
+                // outer face
                 push(a0,nrm,uA,t0); push(a1,nrm,uA,t1); push(b1,nrm,uB,t1);
                 push(a0,nrm,uA,t0); push(b1,nrm,uB,t1); push(b0,nrm,uB,t0);
-                // face interieure (epaisseur), enroulement inverse
+                // inner face (thickness), reversed winding
                 const QVector3D la0=a0-nrm*thick, la1=a1-nrm*thick, lb0=b0-nrm*thick, lb1=b1-nrm*thick, ln=-nrm;
                 push(lb0,ln,uB,t0); push(lb1,ln,uB,t1); push(la1,ln,uA,t1);
                 push(lb0,ln,uB,t0); push(la1,ln,uA,t1); push(la0,ln,uA,t0);
@@ -1034,22 +1034,22 @@ void SWEFluid::drawWaveRoller(QOpenGLShaderProgram* prog) {
     m_rollerBuf.release();
 }
 
-// ===== §1B : spray / eclaboussures =============================================================
-// LCG deterministe (Numerical Recipes) -> [0,1). Seed fixe : capture reproductible (pas de std::rand).
+// ===== Spray / splashes =========================================================================
+// Deterministic LCG (Numerical Recipes) -> [0,1). Fixed seed: reproducible captures (no std::rand).
 float SWEFluid::frand() {
     m_rng = m_rng * 1664525u + 1013904223u;
     return float(m_rng >> 8) / float(1u << 24);
 }
 
-// Emet une gouttelette a la levre : avance (fwd*speed) + elan vertical + scatter aleatoire.
-// La levre du tube est au niveau/sous la surface -> on releve le depart juste au-dessus de l'eau
-// locale, sinon la gouttelette demarre noyee et meurt avant d'arc-er.
+// Emit a droplet at the lip: forward (fwd*speed) + vertical impulse + random scatter.
+// The tube lip is at or below the surface -> lift the starting position just above the local
+// water level, otherwise the droplet starts submerged and dies before arcing.
 void SWEFluid::emitSprayAt(const QVector3D& lip, const QVector3D& fwd, float speed) {
     SprayParticle q;
     q.pos  = lip;
     q.pos.setY(std::max(lip.y(), fluidAtGrid(lip.x(), lip.z()) + 0.15f));
-    // Gerbe up+avant coherente (pas un blob aleatoire) : monte ET part devant la levre, leger
-    // eparpillement lateral -> plume d'eclaboussures plutot qu'une bande.
+    // Coherent up+forward spray (not a random blob): rises AND projects ahead of the lip,
+    // slight lateral scatter -> a splash plume rather than a flat band.
     const float fw = 0.4f + 0.4f*frand();   // avance 0.4..0.8 x vitesse front
     const float up = 0.45f + 0.5f*frand();  // verticale 0.45..0.95 (comparable -> arc visible)
     const QVector3D lat((frand()-0.5f), 0.f, (frand()-0.5f));
@@ -1058,9 +1058,9 @@ void SWEFluid::emitSprayAt(const QVector3D& lip, const QVector3D& fwd, float spe
     m_spray.push_back(q);
 }
 
-// Integre (gravite), tue (age/vie ou retombee sous la surface), remplit le maillage point-sprite.
-// Sous-pas (<=0.02 s) : en capture m_dtSim peut valoir ~0.2 s -> sans cela les gouttelettes
-// teleportent a travers leur arc et passent a tort sous la surface (spray invisible).
+// Integrate (gravity), kill (age/life or dropped below surface), fill point-sprite mesh.
+// Sub-stepped (<=0.02 s): in capture mode m_dtSim can be ~0.2 s -> without this, droplets
+// teleport through their arc and incorrectly go below the surface (invisible spray).
 void SWEFluid::updateSpray() {
     const int   nsub = std::max(1, int(std::ceil(m_dtSim / 0.02f)));
     const float dt   = m_dtSim / float(nsub);
@@ -1069,9 +1069,9 @@ void SWEFluid::updateSpray() {
     for (auto& q : m_spray) {
         for (int s = 0; s < nsub && q.age < q.life; ++s) {
             q.age += dt;
-            q.vel.setY(q.vel.y() + m_sheetG*dt);     // m_sheetG = -9.81 (gravite physique)
+            q.vel.setY(q.vel.y() + m_sheetG*dt);     // m_sheetG = -9.81 (physical gravity)
             q.pos += q.vel*dt;
-            if (q.pos.y() < fluidAtGrid(q.pos.x(), q.pos.z())) q.age = q.life;  // absorbee -> a tuer
+            if (q.pos.y() < fluidAtGrid(q.pos.x(), q.pos.z())) q.age = q.life;  // absorbed -> kill
         }
         if (q.age < q.life)
             m_sprayVerts.push_back({ q.pos.x(), q.pos.y(), q.pos.z(),

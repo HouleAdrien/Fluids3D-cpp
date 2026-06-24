@@ -36,8 +36,8 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     panelTitle->setObjectName("panelTitle");
     dropdownLayout->addWidget(panelTitle);
 
-    // Helper : un slider flottant etiquete (slider entier -> valeur/scale). Evite de repeter
-    // label+slider+connexion 7 fois. `apply` recoit la valeur flottante a chaque mouvement.
+    // Helper: a labelled float slider (integer slider -> value/scale). Avoids repeating
+    // label+slider+connection 7 times. `apply` receives the float value on each change.
     auto addSlider = [this](QVBoxLayout* lay, const QString& name, const QString& unit,
                             float vmin, float vmax, float vdef, float scale, int decimals,
                             std::function<void(float)> apply) {
@@ -60,7 +60,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     sceneLayout->addWidget(new QLabel(tr("Type de terrain")));
     dropdown1 = new QComboBox;
     dropdown1->addItems(QStringList{"Rivière", "Îles", "Canaux", "Pas de terrain", "Plage"});
-    dropdown1->setCurrentIndex(4);  // Plage par defaut (scene plage GEBCO)
+    dropdown1->setCurrentIndex(4);  // Beach by default (GEBCO beach scene)
     sceneLayout->addWidget(dropdown1);
     connect(dropdown1, SIGNAL(currentIndexChanged(int)), this, SLOT(onFirstDropdownChanged(int)));
 
@@ -78,7 +78,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     QVBoxLayout *currentLayout = new QVBoxLayout(currentGroup);
     currentLayout->setSpacing(6);
 
-    // Direction des vagues auto-detectee (bord mer le plus profond) -> pas de combo.
+    // Wave direction is auto-detected (deepest sea border) — no combo needed.
     currentButton = new QPushButton(tr("Activer les vagues"));
     currentLayout->addSpacing(4);
     currentLayout->addWidget(currentButton);
@@ -95,7 +95,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     dropdownLayout->addWidget(currentGroup);
 
     // ============================================================
-    // Deferlement group
+    // Breaking group
     // ============================================================
     QGroupBox *breakGroup = new QGroupBox(tr("Déferlement"));
     QVBoxLayout *breakLayout = new QVBoxLayout(breakGroup);
@@ -105,7 +105,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     dropdownLayout->addWidget(breakGroup);
 
     // ============================================================
-    // Rouleau group (nappe deferlante)
+    // Roller group (breaking sheet)
     // ============================================================
     QGroupBox *rollerGroup = new QGroupBox(tr("Rouleau"));
     QVBoxLayout *rollerLayout = new QVBoxLayout(rollerGroup);
@@ -116,7 +116,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
               [this](float v){ glWidget->SetSheetLaunch(v); });
     addSlider(rollerLayout, tr("Durée"), tr(" s"), 0.1f, 2.0f, 1.20f, 100.f, 2,
               [this](float v){ glWidget->SetSheetLife(v); });
-    // §0 : toggle de representation du deferlement (Mode A tube / Mode B volumetrique stub)
+    // Toggle between breaking-wave representations (Mode A: parametric tube / Mode B: volumetric)
     rollerLayout->addWidget(new QLabel(tr("Type de déferlement")));
     QComboBox *breakModeCombo = new QComboBox;
     breakModeCombo->addItems(QStringList{tr("Tube paramétrique"), tr("Volumétrique")});
@@ -136,7 +136,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     simulationSpeedSlider = new QSlider(Qt::Horizontal);
     simulationSpeedSlider->setMinimum(0);
     simulationSpeedSlider->setMaximum(100);
-    simulationSpeedSlider->setValue(5);   // 0.5x : 1x faisait filer les vagues trop vite
+    simulationSpeedSlider->setValue(5);   // 0.5x: 1x made waves move too fast
     simulationSpeedSlider->setTickPosition(QSlider::NoTicks);
     simLayout->addWidget(labelSpeed);
     simLayout->addWidget(simulationSpeedSlider);
@@ -144,7 +144,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
 
     // Store label for updates
     simulationSpeedSlider->setProperty("speedLabel", QVariant::fromValue((void*)labelSpeed));
-    onSimulationSpeedChanged(simulationSpeedSlider->value());  // sync glWidget (setValue avant connect n'emet rien)
+    onSimulationSpeedChanged(simulationSpeedSlider->value());  // sync glWidget (setValue before connect emits nothing)
 
     dropdownLayout->addWidget(simGroup);
 
@@ -155,8 +155,8 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     QVBoxLayout *meshLayout = new QVBoxLayout(meshGroup);
     meshLayout->setSpacing(6);
 
-    // U2: slider de resolution (les indices 32 bits debloquent >256^2). Rebuild au
-    // relachement seulement (RebuildMesh est cher). Snap a un multiple de 32.
+    // Resolution slider (32-bit indices allow >256^2). Rebuild only on release
+    // (RebuildMesh is expensive). Value is snapped to the nearest multiple of 32.
     resolutionLabel = new QLabel;
     meshLayout->addWidget(resolutionLabel);
     resolutionSlider = new QSlider(Qt::Horizontal);
@@ -165,7 +165,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     resolutionSlider->setPageStep(32);
     resolutionSlider->setValue(200);
     meshLayout->addWidget(resolutionSlider);
-    onResolutionSliderMoved(resolutionSlider->value());   // init du label
+    onResolutionSliderMoved(resolutionSlider->value());   // initialize the label
     connect(resolutionSlider, &QSlider::valueChanged,    this, &Window::onResolutionSliderMoved);
     connect(resolutionSlider, &QSlider::sliderReleased,  this, &Window::onResolutionReleased);
 
@@ -185,7 +185,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     // ============================================================
     // Assemble main layout
     // ============================================================
-    // Le panneau s'allonge (sliders vagues/deferlement/rouleau) -> scrollable verticalement.
+    // The panel grows tall (wave/breaking/roller sliders) — make it vertically scrollable.
     QScrollArea *sideScroll = new QScrollArea;
     sideScroll->setWidget(sidePanel);
     sideScroll->setWidgetResizable(true);
@@ -244,19 +244,19 @@ void Window::onSimulationSpeedChanged(int value) {
     }
 }
 
-// U2: valeur du slider snappee a un multiple de 32 (>=64).
+// Slider value snapped to a multiple of 32 (minimum 64).
 int Window::currentResolution() const {
     int r = (resolutionSlider->value() / 32) * 32;
     return r < 64 ? 64 : r;
 }
 
-// Slider deplace : juste rafraichir le label (pas de rebuild a chaque tick).
+// Slider moved: just refresh the label (no rebuild on every tick).
 void Window::onResolutionSliderMoved(int) {
     int r = currentResolution();
     resolutionLabel->setText(tr("Résolution : %1×%1 vertices").arg(r));
 }
 
-// Relachement : reconstruire le mesh (operation chere).
+// Released: rebuild the mesh (expensive operation).
 void Window::onResolutionReleased() {
     int gridSize = 200;
     switch (gridSizeDropdown->currentIndex()) {

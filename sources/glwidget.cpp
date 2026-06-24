@@ -90,7 +90,7 @@ GLWidget::GLWidget(QWidget *parent)
     format.setStencilBufferSize(8);
     format.setSamples(16);
     format.setAlphaBufferSize(8);
-    format.setVersion(4, 3);   // 4.3 core pour les compute shaders
+    format.setVersion(4, 3);   // 4.3 core required for compute shaders
     format.setProfile(QSurfaceFormat::CoreProfile);
     QSurfaceFormat::setDefaultFormat(format);
     setFocusPolicy(Qt::StrongFocus);
@@ -218,15 +218,15 @@ void GLWidget::initializeGL()
 
     grid_program->release();
 
-    grid = new GridGeometry(300,300,TerrainType::Beach);   // scale-up : domaine plus large, pente plus douce -> les vagues ont la place de shoaler
+    grid = new GridGeometry(300,300,TerrainType::Beach);   // wider domain, gentler slope — gives waves room to shoal
 
     swefluid = new SWEFluid(grid,18);
-    readTuning();    // capte les defauts/env du 1er objet dans m_tuning (sans les ecraser)
+    readTuning();    // seed m_tuning from the first object's defaults/env vars (without overwriting them)
 
-    // Mode B (Etape 0) : solveur volumetrique. initializeGL() peut etre rappele (recreation du
-    // contexte) -> on recree proprement. FLUIDS_BREAKMODE=1 force le Mode B (utile en capture).
+    // Mode B volumetric solver. initializeGL() may be called again on context recreation,
+    // so we always recreate cleanly. FLUIDS_BREAKMODE=1 forces Mode B (useful in capture mode).
     delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);
-    m_flip->setSWE(swefluid);   // AVANT init() : le seed remplit jusqu'a la surface de la lame SWE
+    m_flip->setSWE(swefluid);   // must be called BEFORE init(): seed fills up to the SWE water surface
     m_flip->init();
     m_flipSolo = (qEnvironmentVariable("FLUIDS_FLIP_KEEPOCEAN") != "1");
     if (qEnvironmentVariable("FLUIDS_BREAKMODE").toInt() == 1) {
@@ -263,11 +263,11 @@ void GLWidget::initializeGL()
     sunVBO.allocate(sunVertices, sizeof(sunVertices));
     sunVAO.release();
 
-    // U5/Phase3 : programme du rouleau deferlant (whitewater).
+    // Breaking-wave roller shader (whitewater).
     m_rollerProgram = makeProgram(":/wave_roller_vshader.glsl", ":/wave_roller_fshader.glsl");
 
-    // §1B : programme du spray (point sprites additifs). Source inline : ~15 lignes, pas de
-    // fichier/qrc dedie. ponytail: promouvoir en .glsl si ca grossit.
+    // Spray shader (additive point sprites). Source is inline (~15 lines); promote to a
+    // dedicated .glsl file if it grows.
     m_sprayProgram = new QOpenGLShaderProgram;
     m_sprayProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, R"(#version 150
 in vec3 vertex;
@@ -286,8 +286,8 @@ out vec4 frag;
 void main(){
     float r = length(gl_PointCoord - vec2(0.5));
     if(r > 0.5) discard;
-    float a = smoothstep(0.5, 0.0, r) * (1.0 - v_life) * 0.9;  // disque doux, s'estompe avec l'age
-    frag = vec4(vec3(1.0), a);                                  // blanc ; blend additif = brillance
+    float a = smoothstep(0.5, 0.0, r) * (1.0 - v_life) * 0.9;  // soft disk, fades with age
+    frag = vec4(vec3(1.0), a);                                  // white; additive blend = brightness
 })");
     if (!m_sprayProgram->link())
         qWarning() << "Spray program link FAIL" << m_sprayProgram->log();
@@ -304,10 +304,10 @@ void main(){
     connect(m_simTimer, &QTimer::timeout, this, &GLWidget::updateSimulation);
     m_simTimer->start(16);
 
-    // Mode capture : pilote par la var d'env FLUIDS_CAPTURE_DIR (voir capture.ps1).
-    // !m_captureTimer : initializeGL() peut etre rappele si le contexte GL est recree
-    // au premier affichage -> on n'arme la capture (et la vague) qu'une seule fois.
-    // Debug : heatmap d'amplitude des vagues (FLUIDS_DEBUG_HEIGHT=1).
+    // Capture mode driven by FLUIDS_CAPTURE_DIR (see capture.ps1).
+    // Guard on !m_captureTimer: initializeGL() may be called again if the GL context is
+    // recreated on first display — arm the capture (and the wavemaker) only once.
+    // Wave-amplitude heatmap (FLUIDS_DEBUG_HEIGHT=1).
     m_debugHeight = (qEnvironmentVariable("FLUIDS_DEBUG_HEIGHT") == "1");
 
     m_captureDir = qEnvironmentVariable("FLUIDS_CAPTURE_DIR");
@@ -316,21 +316,21 @@ void main(){
         int s = qEnvironmentVariable("FLUIDS_CAP_STEPS").toInt(&ok); if (ok && s > 0) m_capSteps = s;
         int n = qEnvironmentVariable("FLUIDS_CAP_SHOTS").toInt(&ok); if (ok && n > 0) m_capShots = n;
         m_capSeek = (qEnvironmentVariable("FLUIDS_CAP_SEEK") == "1");
-        // initializeGL() peut etre rappele (recreation du contexte GL) -> swefluid est
-        // reconstruit a chaque fois. On (re)active donc le batteur sur l'objet COURANT a
-        // chaque appel, sinon la 2e init le laisse desactive et la capture filme une mer plate.
+        // initializeGL() may be called again (GL context recreation) — swefluid is
+        // rebuilt each time. Re-enable the wavemaker on the CURRENT object so the second
+        // init does not leave it disabled and capture a flat sea.
         swefluid->SetCurrentEnabled(true);
-        // Calibration capture : amplitude/ratio de deferlement reglables sans recompiler -> on peut
-        // filmer une scene qui DEFERLE vraiment (rouleau + spray + ecume) au lieu de la mer marginale.
+        // Capture calibration: amplitude/break ratio are settable via env vars without recompiling,
+        // so we can film a scene that actually breaks (roller + spray + foam).
         float a  = qEnvironmentVariable("FLUIDS_CAP_AMP").toFloat(&ok);        if (ok && a  > 0) SetWaveAmplitude(a);
         float br = qEnvironmentVariable("FLUIDS_CAP_BREAKRATIO").toFloat(&ok); if (ok && br > 0) SetBreakRatio(br);
-        int   bm = qEnvironmentVariable("FLUIDS_CAP_BREAKMODE").toInt(&ok);    if (ok && bm >= 0) SetBreakMode(bm); // 0=rouleau A, 1=FLIP B
+        int   bm = qEnvironmentVariable("FLUIDS_CAP_BREAKMODE").toInt(&ok);    if (ok && bm >= 0) SetBreakMode(bm); // 0=roller A, 1=FLIP B
         swefluid->updateVertexBuffer();
         if (!m_captureTimer) {
             QDir().mkpath(m_captureDir);
-            // Capture deterministe : on pilote la simu pas-a-pas dans runCaptureStep (nombre
-            // de pas FIXE par image) au lieu du timer wall-clock -> evolution independante du
-            // frame rate (captures reproductibles).
+            // Deterministic capture: simulation is stepped frame-by-frame inside runCaptureStep
+            // (a FIXED step count per frame) rather than by a wall-clock timer — evolution is
+            // frame-rate-independent and captures are reproducible.
             if (m_simTimer) m_simTimer->stop();
             m_captureTimer = new QTimer(this);
             connect(m_captureTimer, &QTimer::timeout, this, [this] { runCaptureStep(); });
@@ -351,34 +351,34 @@ void GLWidget::runCaptureStep() {
     auto advance = [&](int steps){
         for (int s = 0; s < steps; ++s) swefluid->ShallowWaterStep(dt);
         swefluid->updateDrawBufferGPU();
-        swefluid->updateBreakingWaves(steps * dt);   // temps sim REEL ecoule (suivi du front)
-        // Mode B (Etape 0) : avance le solveur volumetrique en phase avec la capture.
+        swefluid->updateBreakingWaves(steps * dt);   // actual sim time elapsed (front tracking)
+        // Mode B: advance the volumetric solver in step with the capture.
         if (m_tuning.breakMode == 1 && m_flip) {
-            swefluid->syncFieldFromGPU();   // Etape 2 : champ SWE frais pour l'inflow FLIP
+            swefluid->syncFieldFromGPU();   // fresh SWE field for the FLIP inflow
             for (int s = 0; s < steps; ++s) m_flip->step(0.016f);
         }
     };
 
-    // Seek (1re image) : avance jusqu'au 1er deferlement pour cadrer un break (FLUIDS_CAP_SEEK=1).
+    // Seek (first frame): fast-forward to the first breaking wave to frame a break (FLUIDS_CAP_SEEK=1).
     if (m_capSeek && m_captureShot == 0) {
         int seek = 0;
         while (!swefluid->hasRoller() && seek < 6000) { advance(m_capSteps); seek += m_capSteps; }
-        qDebug() << "[CAPTURE] seek deferlement apres" << seek << "pas";
+        qDebug() << "[CAPTURE] seek: breaking wave after" << seek << "steps";
     } else {
         advance(m_capSteps);
     }
     doneCurrent();
     time += getShaderDeltaTime();
 
-    // Camera : orbite basse et rapprochee autour du centre (vue rasante de la zone de surf,
-    // assez pres pour voir le relief et le rouleau). ~1 tour sur toute la sequence.
-    // Cadre le break : vise le centroide du rouleau (sinon on regarde le centre de grille = eau plate).
-    if (m_tuning.breakMode == 1 && m_flip) {        // Mode B : cadre la dalle (pas le centre de grille)
+    // Camera: low, close orbit around the center (grazing view of the surf zone,
+    // close enough to see the relief and roller). ~1 full revolution over the sequence.
+    // Frame the break: aim at the roller centroid (otherwise we look at the grid center = flat water).
+    if (m_tuning.breakMode == 1 && m_flip) {        // Mode B: frame the FLIP slab (not the grid center)
         QVector3D fc = m_flip->centroid(); center.setX(fc.x()); center.setZ(fc.z());
     } else if (swefluid->hasRoller()) { QVector3D rc = swefluid->rollerCentroid(); center.setX(rc.x()); center.setZ(rc.z()); }
     const float ang   = 6.2831853f * float(m_captureShot) / float(m_capShots);
-    // Cadrage reglable (FLUIDS_CAP_RADIUS en cellules, FLUIDS_CAP_HEIGHT au-dessus du repos) pour
-    // une vue rapprochee de profil de la zone de surf (juger l'enroulement du rouleau).
+    // Adjustable framing (FLUIDS_CAP_RADIUS in cells, FLUIDS_CAP_HEIGHT above rest level) for
+    // a close profile view of the surf zone (to judge roller curl).
     bool okR=false, okH=false;
     float rEnv = qEnvironmentVariable("FLUIDS_CAP_RADIUS").toFloat(&okR);
     float hEnv = qEnvironmentVariable("FLUIDS_CAP_HEIGHT").toFloat(&okH);
@@ -409,7 +409,7 @@ void GLWidget::initializeSkybox()
     // Skybox Shader Program
     m_skyboxProgram = makeProgram(":/skybox_vshader.glsl", ":/skybox_fshader.glsl");
 
-    // Noms des fichiers pour chaque face de la cubemap
+    // Filenames for each cubemap face
     QStringList faceFilenames = {
         ":/Images/right.png",   // Face 1: Right
         ":/Images/left.png",    // Face 2: Left
@@ -419,11 +419,11 @@ void GLWidget::initializeSkybox()
         ":/Images/back.png"     // Face 6: Back
     };
 
-    // Création de la texture cubemap
+    // Create the cubemap texture
     glGenTextures(1, &cubemapTexture);
     glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTexture);
 
-    // Charger chaque face de la cubemap
+    // Load each cubemap face
     for (int i = 0; i < faceFilenames.size(); ++i) {
         QImage faceImage(faceFilenames[i]);
         if (faceImage.isNull()) {
@@ -431,10 +431,10 @@ void GLWidget::initializeSkybox()
             return;
         }
 
-        // Convertir l'image en format OpenGL approprié si nécessaire
+        // Convert to the OpenGL-compatible format if necessary
         QImage glFormatImage = faceImage.convertToFormat(QImage::Format_RGB888);
 
-        // Charger l'image dans la texture cubemap
+        // Upload the face image into the cubemap texture
         glTexImage2D(
             GL_TEXTURE_CUBE_MAP_POSITIVE_X + i,
             0, GL_RGB, glFormatImage.width(), glFormatImage.height(), 0,
@@ -505,9 +505,8 @@ void GLWidget::paintGL() {
     glViewport(0, 0, viewportSize.width(), viewportSize.height());
     RenderScene(true, {0, -1, 0, 10000});
 
-    // Mode B (Etape 0) : surfacage screen-space du solveur volumetrique, compose PAR-DESSUS la
-    // scene (compositing fin avec l'eau planaire = reporte post-Etape 0). Densite du pixel ratio
-    // ecran pris en compte (HiDPI) pour des FBO a la bonne taille.
+    // Mode B: screen-space surface reconstruction of the volumetric solver, composited ON TOP of
+    // the scene. Device pixel ratio is accounted for (HiDPI) so the FBOs are the right size.
     if (m_tuning.breakMode == 1 && m_flip && m_flip->ready()) {
         const qreal dpr = devicePixelRatioF();
         const int pw = int(viewportSize.width()  * dpr), ph = int(viewportSize.height() * dpr);
@@ -525,15 +524,15 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     m_view = camera->GetViewMatrix();
 
-    // Mode B "solo" : on n'affiche PAS l'eau planaire (la SWE tourne toujours en fond mais le
-    // compositing dalle<->plan est reporte) -> le combo "Type de deferlement" sert de bascule
-    // A (plan + tube) / B (FLIP seul). FLUIDS_FLIP_KEEPOCEAN=1 reaffiche les deux.
+    // Mode B solo: planar water is NOT drawn (SWE still runs in the background, but the
+    // FLIP-slab/planar compositing is deferred) — the "Type de déferlement" combo acts as a
+    // toggle: A (planar + tube) / B (FLIP only). FLUIDS_FLIP_KEEPOCEAN=1 shows both.
     const bool drawPlanar = !(m_tuning.breakMode == 1 && m_flipSolo);
 
     if(withWater && drawPlanar){
         m_program->bind();
 
-        // Mise à jour de la matrice MVP (Model-View-Projection)
+        // Update the MVP (Model-View-Projection) matrix
         m_program->setUniformValue(m_mvp_matrix_loc, m_projection * m_view * m_model);
         QMatrix3x3 normal_matrix = m_model.normalMatrix();
         m_program->setUniformValue(m_normal_matrix_loc, normal_matrix);
@@ -547,12 +546,12 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
         m_program->setUniformValue(cameraposloc, camera->Position);
         m_program->setUniformValue("debugHeight", m_debugHeight ? 1 : 0);
         m_program->setUniformValue("waterBase", static_cast<float>(swefluid->BaseWaterHeight));
-        // Dessin de la grille
+        // Draw the fluid grid
         swefluid->drawGridGeometry(m_program);
 
         m_program->release();
 
-        // U5/Phase3 : rouleau deferlant par-dessus l'eau (whitewater, translucide).
+        // Breaking-wave roller drawn over the water (whitewater, translucent).
         if (m_rollerProgram && swefluid->hasRoller()) {
             m_rollerProgram->bind();
             m_rollerProgram->setUniformValue("mvp_matrix", m_projection * m_view * m_model);
@@ -571,7 +570,7 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     QMatrix3x3 grid_normal_matrix = m_model.normalMatrix();
     grid_program->setUniformValue(grid_normal_matrix_loc, grid_normal_matrix);
     grid_program->setUniformValue(grid_plane_loc,clippingPlane);
-    // Dessin de la grille
+    // Draw the terrain grid
     grid->drawGridGeometry(grid_program);
 
     grid_program->release();
@@ -614,9 +613,9 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     sunVAO.release();
     m_sunProgram->release();
 
-    // §1B : spray EN DERNIER (apres skybox/soleil) -> blend additif par-dessus le ciel deja rendu
-    // (sinon les gouttelettes au-dessus de l'horizon s'additionnent a la couleur de clear sombre =
-    // points noirs). Test de profondeur ON (occlusion par la vague) mais ecriture OFF (translucide).
+    // Spray is drawn LAST (after skybox/sun) so additive blend goes on top of the already-rendered sky.
+    // Without this, droplets above the horizon additively blend against the dark clear color = black dots.
+    // Depth test ON (occluded by the wave) but depth write OFF (translucent).
     if (withWater && m_sprayProgram && swefluid->hasSpray()) {
         glEnable(GL_PROGRAM_POINT_SIZE);
         glDepthMask(GL_FALSE);
@@ -711,13 +710,13 @@ void GLWidget::updateSimulation() {
     for (int i = 0; i < m_swSubSteps; ++i) {
         swefluid->ShallowWaterStep(dt);
     }
-    // Zero-copy : le compute ecrit directement le VBO une fois par frame.
+    // Zero-copy: the compute shader writes directly into the VBO once per frame.
     swefluid->updateDrawBufferGPU();
-    // U5/Phase3 : construit le rouleau deferlant a partir des fronts (1x / frame, contexte courant).
-    swefluid->updateBreakingWaves(m_swSubSteps * dt);   // temps sim REEL ecoule (suivi du front)
-    // Mode B (Etape 0) : pas du solveur volumetrique (vague scriptee, decouplee de la SWE).
+    // Build the breaking-wave roller from the fronts (once per frame, context is current).
+    swefluid->updateBreakingWaves(m_swSubSteps * dt);   // actual sim time elapsed (front tracking)
+    // Mode B: step the volumetric solver (scripted wave, decoupled from SWE).
     if (m_tuning.breakMode == 1 && m_flip) {
-        swefluid->syncFieldFromGPU();   // Etape 2 : champ SWE frais pour l'inflow FLIP
+        swefluid->syncFieldFromGPU();   // fresh SWE field for the FLIP inflow
         const float dtF = 0.016f * simulationSpeed;
         for (int i = 0; i < 2; ++i) m_flip->step(dtF);
     }
@@ -729,7 +728,7 @@ void GLWidget::updateSimulation() {
 }
 
 void GLWidget::resizeGL(int w, int h) {
-    if (h == 0) h = 1; // Prévenir la division par zéro
+    if (h == 0) h = 1; // Prevent division by zero
     m_projection.setToIdentity();
     m_projection.perspective(m_currentFoV, float(w) / float(h), 0.01f, 10000.0f);
 }
@@ -830,15 +829,15 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
         int numberOfCircles = 3;
         int borderThickness = 1;
 
-        // Utiliser des coordonnées relatives à la taille de la grille
+        // Use coordinates relative to the grid size
         int gridWidth = swefluid->gridWidth;
         int gridDepth = swefluid->gridDepth;
 
         for (int i = 0; i < numberOfCircles; ++i) {
-             // Générer des positions aléatoires dans 75% de la grille (pour éviter les bords)
+             // Random positions within 75% of the grid (to avoid the borders)
              int centerX = (rand() % (gridWidth * 3 / 4)) + (gridWidth / 8);
              int centerY = (rand() % (gridDepth * 3 / 4)) + (gridDepth / 8);
-             int diameter = gridWidth / 20; // Diamètre proportionnel à la grille
+             int diameter = gridWidth / 20; // Diameter proportional to the grid size
              int radius = diameter / 2;
 
              for (int x = centerX - radius; x <= centerX + radius; ++x) {
@@ -857,7 +856,7 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
     }
 
     if (event->key() == Qt::Key_P) {
-        // Position relative au centre de la grille
+        // Position relative to the grid center
         int gridWidth = swefluid->gridWidth;
         int gridDepth = swefluid->gridDepth;
         float centerX = gridWidth / 2.0f;
@@ -874,7 +873,7 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
 }
 
 void GLWidget::ChangeTerrain(int index){
-    // Déterminer le type de terrain
+    // Determine terrain type
     switch (index) {
     case 0: currentTerrainType = TerrainType::River; break;
     case 1: currentTerrainType = TerrainType::Island; break;
@@ -884,12 +883,12 @@ void GLWidget::ChangeTerrain(int index){
     default: currentTerrainType = TerrainType::Beach; break;
     }
 
-    // Utiliser RebuildMesh pour reconstruire avec les paramètres actuels
+    // Rebuild with the current parameters
     RebuildMesh(currentResolutionWidth, currentResolutionDepth, currentGridSize);
 }
 
 void GLWidget::SetCurrentEnabled(bool enabled) {
-    m_wavesEnabled = enabled;   // memorise pour RebuildMesh (qui recree swefluid)
+    m_wavesEnabled = enabled;   // saved so RebuildMesh (which recreates swefluid) can re-apply it
     if (swefluid) {
         swefluid->SetCurrentEnabled(enabled);
     }
@@ -913,8 +912,8 @@ void GLWidget::SetSimulationSpeed(float speed) {
     simulationSpeed = speed;
 }
 
-// Amorce m_tuning depuis swefluid : capte les defauts (et les FLUIDS_* lus au constructeur)
-// pour que les sliders demarrent sur les bonnes valeurs sans ecraser l'env.
+// Seed m_tuning from swefluid: captures defaults (and FLUIDS_* env vars read in the constructor)
+// so that UI sliders start at the correct values without overwriting the environment.
 void GLWidget::readTuning() {
     if (!swefluid) return;
     m_tuning.amplitude   = swefluid->waveAmplitude();
@@ -927,7 +926,7 @@ void GLWidget::readTuning() {
     m_tuning.breakMode   = static_cast<int>(swefluid->breakMode());
 }
 
-// Pousse le tuning IHM courant vers swefluid (apres un RebuildMesh qui recree l'objet).
+// Push the current UI tuning into swefluid (after a RebuildMesh that recreated the object).
 void GLWidget::applyTuning() {
     if (!swefluid) return;
     swefluid->setWaveAmplitude(m_tuning.amplitude);
@@ -941,12 +940,12 @@ void GLWidget::applyTuning() {
 }
 
 void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize) {
-    // Sauvegarder les nouveaux paramètres
+    // Save the new parameters
     currentResolutionWidth = resolutionWidth;
     currentResolutionDepth = resolutionDepth;
     currentGridSize = gridSize;
 
-    // Détruire les anciennes ressources
+    // Destroy old resources
     foreach (Sphere*sphere, spheres) {
         delete sphere;
     }
@@ -957,15 +956,15 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
     delete swefluid;
     delete grid;
 
-    // CORRECTION : GridGeometry prend la RÉSOLUTION, pas la taille !
+    // Note: GridGeometry takes RESOLUTION, not world size.
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
     swefluid = new SWEFluid(grid, 18);
-    swefluid->SetCurrentEnabled(m_wavesEnabled);   // re-applique le batteur sur le nouvel objet
-    applyTuning();                                 // re-applique le tuning IHM (vagues/rouleau)
-    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);  // Mode B suit la nouvelle grille
+    swefluid->SetCurrentEnabled(m_wavesEnabled);   // re-apply wavemaker state to the new object
+    applyTuning();                                 // re-apply UI tuning (waves/roller)
+    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);  // Mode B follows the new grid
     m_flip->setSWE(swefluid); m_flip->init();
     doneCurrent();
 
-    // Forcer un rafraîchissement
+    // Force a repaint
     update();
 }
