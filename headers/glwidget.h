@@ -69,6 +69,8 @@ protected:
 private:
     void setupVertexAttribs();
     void updateProjectionMatrix();
+    // Compile+link a vertex/fragment program from qrc paths (warns on failure).
+    QOpenGLShaderProgram* makeProgram(const char* vsPath, const char* fsPath);
     void updateSpheresPhysics(float dt);   // CPU + GPU upload; called once per paintGL.
     void renderSpheres();                  // Render-only; called by each RenderScene pass.
     void resolveSphereCollisions();

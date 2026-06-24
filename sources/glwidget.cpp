@@ -144,6 +144,16 @@ void GLWidget::cleanup()
     doneCurrent();
 }
 
+QOpenGLShaderProgram* GLWidget::makeProgram(const char* vsPath, const char* fsPath)
+{
+    auto* p = new QOpenGLShaderProgram;
+    if (!p->addShaderFromSourceFile(QOpenGLShader::Vertex, vsPath) ||
+        !p->addShaderFromSourceFile(QOpenGLShader::Fragment, fsPath) ||
+        !p->link())
+        qWarning() << "Program link FAIL" << vsPath << fsPath << p->log();
+    return p;
+}
+
 void GLWidget::initializeGL()
 {
     connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GLWidget::cleanup);
@@ -152,21 +162,12 @@ void GLWidget::initializeGL()
     m_renderVAO.create();   // shared VAO for the legacy (no-VAO) geometry draws
     glClearColor(0, 0, 0, m_transparent ? 0 : 1);
     glEnable(GL_CLIP_DISTANCE0);
-    //FLUID
-    m_program = new QOpenGLShaderProgram;
-    if (!m_program->addShaderFromSourceFile(QOpenGLShader::Vertex, ":/vshader.glsl"))
-        close();
-    if (!m_program->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/fshader.glsl"))
-        close();
-
     // Define the sun's position
     QVector3D sunPosition = QVector3D(100, 200, 100);
 
-
-    if (!m_program->link())
-        close();
-    if (!m_program->bind())
-        close();
+    //FLUID
+    m_program = makeProgram(":/vshader.glsl", ":/fshader.glsl");
+    m_program->bind();
 
     m_mvp_matrix_loc = m_program->uniformLocation("mvp_matrix");
     m_normal_matrix_loc = m_program->uniformLocation("normal_matrix");
@@ -205,16 +206,8 @@ void GLWidget::initializeGL()
 
 
     //TEST GRID
-    grid_program = new QOpenGLShaderProgram;
-    if (!grid_program->addShaderFromSourceFile(QOpenGLShader::Vertex, ":/grid_vshader.glsl"))
-        close();
-    if (!grid_program->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/grid_fshader.glsl"))
-        close();
-
-    if (!grid_program->link())
-        close();
-    if (!grid_program->bind())
-        close();
+    grid_program = makeProgram(":/grid_vshader.glsl", ":/grid_fshader.glsl");
+    grid_program->bind();
 
     grid_mvp_matrix_loc = grid_program->uniformLocation("mvp_matrix");
     grid_normal_matrix_loc = grid_program->uniformLocation("normal_matrix");
@@ -246,15 +239,8 @@ void GLWidget::initializeGL()
 
     initializeSkybox();
 
-    m_sphereProgram = new QOpenGLShaderProgram;
-    m_sphereProgram->addShaderFromSourceFile(QOpenGLShader::Vertex, ":/sphere_vshader.glsl");
-
-    m_sphereProgram->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/sphere_fshader.glsl");
-
-    if (!m_sphereProgram->link())
-        close();
-    if (!m_sphereProgram->bind())
-        close();
+    m_sphereProgram = makeProgram(":/sphere_vshader.glsl", ":/sphere_fshader.glsl");
+    m_sphereProgram->bind();
 
     sphere_mvp_matrix_loc = m_sphereProgram->uniformLocation("mvp_matrix");
     sphere_normal_matrix_loc = m_sphereProgram->uniformLocation("normal_matrix");
@@ -267,10 +253,7 @@ void GLWidget::initializeGL()
     m_sphereProgram->release();
 
     // Sun Shader Program
-    m_sunProgram = new QOpenGLShaderProgram;
-    m_sunProgram->addShaderFromSourceFile(QOpenGLShader::Vertex, ":/sun_vshader.glsl");
-    m_sunProgram->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/sun_fshader.glsl");
-    m_sunProgram->link();
+    m_sunProgram = makeProgram(":/sun_vshader.glsl", ":/sun_fshader.glsl");
 
     // Sun geometry setup
     sunVAO.create();
@@ -281,11 +264,7 @@ void GLWidget::initializeGL()
     sunVAO.release();
 
     // U5/Phase3 : programme du rouleau deferlant (whitewater).
-    m_rollerProgram = new QOpenGLShaderProgram;
-    m_rollerProgram->addShaderFromSourceFile(QOpenGLShader::Vertex,   ":/wave_roller_vshader.glsl");
-    m_rollerProgram->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/wave_roller_fshader.glsl");
-    if (!m_rollerProgram->link())
-        qWarning() << "Roller program link FAIL" << m_rollerProgram->log();
+    m_rollerProgram = makeProgram(":/wave_roller_vshader.glsl", ":/wave_roller_fshader.glsl");
 
     // §1B : programme du spray (point sprites additifs). Source inline : ~15 lignes, pas de
     // fichier/qrc dedie. ponytail: promouvoir en .glsl si ca grossit.
@@ -428,13 +407,7 @@ void GLWidget::runCaptureStep() {
 void GLWidget::initializeSkybox()
 {
     // Skybox Shader Program
-    m_skyboxProgram = new QOpenGLShaderProgram;
-    if (!m_skyboxProgram->addShaderFromSourceFile(QOpenGLShader::Vertex, ":/skybox_vshader.glsl"))
-        close();
-    if (!m_skyboxProgram->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/skybox_fshader.glsl"))
-        close();
-    if (!m_skyboxProgram->link())
-        close();
+    m_skyboxProgram = makeProgram(":/skybox_vshader.glsl", ":/skybox_fshader.glsl");
 
     // Noms des fichiers pour chaque face de la cubemap
     QStringList faceFilenames = {
