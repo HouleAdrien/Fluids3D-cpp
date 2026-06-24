@@ -13,6 +13,13 @@ QMatrix4x4 Camera::GetViewMatrix() const {
 }
 
 
+void Camera::LookAt(const QVector3D& target) {
+    QVector3D dir = (target - Position).normalized();
+    Pitch = qRadiansToDegrees(qAsin(qBound(-1.0f, dir.y(), 1.0f)));
+    Yaw   = qRadiansToDegrees(qAtan2(dir.z(), dir.x()));
+    updateCameraVectors();
+}
+
 void Camera::ProcessKeyboard(int key, float deltaTime) {
     float velocity = MovementSpeed * deltaTime;
     // Flèches directionnelles

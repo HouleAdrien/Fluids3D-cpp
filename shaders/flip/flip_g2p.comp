@@ -1,0 +1,138 @@
+#version 430
+// Grid-to-Particle + gravite + advection + collisions.
+//  S3/2.2 APIC : v_p = Σ w v_i (PIC), et on RECONSTRUIT la matrice affine C (lignes cu/cv/cw) =
+//    (3/h^2) Σ w v_i (x_face - x_p) (D^-1 = 3/h^2 pour des poids trilineaires). Pas de bruit FLIP.
+//  flipness>0 garde un melange du delta FLIP (v_p + interp(velNew-velOrig)) pour du detail ; 0 = pur APIC.
+//  gravite appliquee DIRECTEMENT a la particule -> les particules en l'air retombent (overturning visible).
+layout(local_size_x=256) in;
+layout(std430,binding=0) buffer Pos { vec4 pos[]; };
+layout(std430,binding=1) buffer Vel { vec4 vel[]; };
+layout(std430,binding=2) readonly buffer VU { float velU[]; };
+layout(std430,binding=3) readonly buffer OU { float origU[]; };
+layout(std430,binding=4) readonly buffer VV { float velV[]; };
+layout(std430,binding=5) readonly buffer OV { float origV[]; };
+layout(std430,binding=6) readonly buffer VW { float velW[]; };
+layout(std430,binding=7) readonly buffer OW { float origW[]; };
+layout(std430,binding=8) readonly buffer GND { float ground[]; }; // nx*nz, centres de cellule
+layout(std430,binding=9) readonly buffer INF { float inflow[]; }; // (vitesse onshore, surface Y) / colonne
+layout(std430,binding=10) buffer CAF { vec4 cRows[]; };           // APIC : 3 lignes (cu,cv,cw)/particule
+layout(std430,binding=11) readonly buffer SRF { float surf[]; };  // C1 : surface SWE par colonne (Y monde)
+uniform int nx,ny,nz,nP;
+uniform vec3 origin; uniform float h, dt, flipness, gravity, maxSpeed;
+uniform int hydro;   // C1 : 1 -> gravite particule SEULEMENT dans l'air (le bulk a la gravite grille)
+// Etape 2 : wavemaker SWE au bord mer
+uniform int inOn, seaSide, inletBand, alongLen;
+uniform vec3 onshore; uniform float inGain, inLift;
+
+int uIdx(int i,int j,int k){ return i + (nx+1)*(j + ny*k); }
+int vIdx(int i,int j,int k){ return i + nx*(j + (ny+1)*k); }
+int wIdx(int i,int j,int k){ return i + nx*(j + ny*k); }
+
+// renvoie vpic (Σw velNew), + vo=velOrig interpolee (delta FLIP) + crow=(3/h^2)Σw vel (fp-xp) (APIC)
+float sampU(vec3 g, vec3 xp, out float vo, out vec3 crow){
+    float sx=g.x, sy=g.y-0.5, sz=g.z-0.5;
+    int i0=int(floor(sx)), j0=int(floor(sy)), k0=int(floor(sz));
+    float fx=sx-float(i0), fy=sy-float(j0), fz=sz-float(k0);
+    float vn=0.0,vob=0.0,sw=0.0; vec3 B=vec3(0.0);
+    for(int dk=0;dk<2;dk++)for(int dj=0;dj<2;dj++)for(int di=0;di<2;di++){
+        int i=i0+di,j=j0+dj,k=k0+dk;
+        if(i<0||i>nx||j<0||j>=ny||k<0||k>=nz) continue;
+        float wgt=(di==0?1.0-fx:fx)*(dj==0?1.0-fy:fy)*(dk==0?1.0-fz:fz);
+        int id=uIdx(i,j,k); float vv=velU[id];
+        vec3 fp=origin+h*vec3(float(i),float(j)+0.5,float(k)+0.5);
+        vn+=wgt*vv; vob+=wgt*origU[id]; B+=wgt*vv*(fp-xp); sw+=wgt;
+    }
+    if(sw<=0.0){ vo=0.0; crow=vec3(0.0); return 0.0; }
+    vo=vob/sw; crow=(3.0/(h*h))*(B/sw); return vn/sw;
+}
+float sampV(vec3 g, vec3 xp, out float vo, out vec3 crow){
+    float sx=g.x-0.5, sy=g.y, sz=g.z-0.5;
+    int i0=int(floor(sx)), j0=int(floor(sy)), k0=int(floor(sz));
+    float fx=sx-float(i0), fy=sy-float(j0), fz=sz-float(k0);
+    float vn=0.0,vob=0.0,sw=0.0; vec3 B=vec3(0.0);
+    for(int dk=0;dk<2;dk++)for(int dj=0;dj<2;dj++)for(int di=0;di<2;di++){
+        int i=i0+di,j=j0+dj,k=k0+dk;
+        if(i<0||i>=nx||j<0||j>ny||k<0||k>=nz) continue;
+        float wgt=(di==0?1.0-fx:fx)*(dj==0?1.0-fy:fy)*(dk==0?1.0-fz:fz);
+        int id=vIdx(i,j,k); float vv=velV[id];
+        vec3 fp=origin+h*vec3(float(i)+0.5,float(j),float(k)+0.5);
+        vn+=wgt*vv; vob+=wgt*origV[id]; B+=wgt*vv*(fp-xp); sw+=wgt;
+    }
+    if(sw<=0.0){ vo=0.0; crow=vec3(0.0); return 0.0; }
+    vo=vob/sw; crow=(3.0/(h*h))*(B/sw); return vn/sw;
+}
+float sampW(vec3 g, vec3 xp, out float vo, out vec3 crow){
+    float sx=g.x-0.5, sy=g.y-0.5, sz=g.z;
+    int i0=int(floor(sx)), j0=int(floor(sy)), k0=int(floor(sz));
+    float fx=sx-float(i0), fy=sy-float(j0), fz=sz-float(k0);
+    float vn=0.0,vob=0.0,sw=0.0; vec3 B=vec3(0.0);
+    for(int dk=0;dk<2;dk++)for(int dj=0;dj<2;dj++)for(int di=0;di<2;di++){
+        int i=i0+di,j=j0+dj,k=k0+dk;
+        if(i<0||i>=nx||j<0||j>=ny||k<0||k>nz) continue;
+        float wgt=(di==0?1.0-fx:fx)*(dj==0?1.0-fy:fy)*(dk==0?1.0-fz:fz);
+        int id=wIdx(i,j,k); float vv=velW[id];
+        vec3 fp=origin+h*vec3(float(i)+0.5,float(j)+0.5,float(k));
+        vn+=wgt*vv; vob+=wgt*origW[id]; B+=wgt*vv*(fp-xp); sw+=wgt;
+    }
+    if(sw<=0.0){ vo=0.0; crow=vec3(0.0); return 0.0; }
+    vo=vob/sw; crow=(3.0/(h*h))*(B/sw); return vn/sw;
+}
+float groundAt(vec3 wp){
+    float gx=(wp.x-origin.x)/h-0.5, gz=(wp.z-origin.z)/h-0.5;
+    int i0=int(floor(gx)), k0=int(floor(gz));
+    i0=clamp(i0,0,nx-2); k0=clamp(k0,0,nz-2);
+    float fx=clamp(gx-float(i0),0.0,1.0), fz=clamp(gz-float(k0),0.0,1.0);
+    float a=ground[i0+nx*k0],     b=ground[(i0+1)+nx*k0];
+    float c=ground[i0+nx*(k0+1)], d=ground[(i0+1)+nx*(k0+1)];
+    return (a*(1.0-fx)+b*fx)*(1.0-fz)+(c*(1.0-fx)+d*fx)*fz;
+}
+void main(){
+    uint p=gl_GlobalInvocationID.x; if(p>=uint(nP)) return;
+    vec3 wp=pos[p].xyz; vec3 g=(wp-origin)/h;
+    float uo,vo2,wo; vec3 cu,cv,cw;
+    float un=sampU(g,wp,uo,cu), vn=sampV(g,wp,vo2,cv), wn=sampW(g,wp,wo,cw);
+    vec3 vpic=vec3(un,vn,wn);
+    vec3 vflip=vel[p].xyz + vec3(un-uo, vn-vo2, wn-wo);
+    vec3 nv=mix(vpic,vflip,flipness);                // flipness=0 -> APIC pur
+    // stocke la matrice affine reconstruite (APIC). flipness=0 -> C pleinement actif.
+    cRows[3u*p+0u]=vec4(cu*(1.0-flipness),0.0);
+    cRows[3u*p+1u]=vec4(cv*(1.0-flipness),0.0);
+    cRows[3u*p+2u]=vec4(cw*(1.0-flipness),0.0);
+    // gravite explicite sur la particule. hydro=1 : seulement si la particule est dans l'AIR
+    // (au-dessus de la surface SWE de sa colonne) ; le bulk submerge a deja la gravite cote grille.
+    bool air=true;
+    if(hydro==1){
+        int gi=clamp(int(floor(g.x)),0,nx-1), gk=clamp(int(floor(g.z)),0,nz-1);
+        air = wp.y > surf[gi+nx*gk];
+    }
+    if(air) nv.y += gravity*dt;
+    // Etape 2 : wavemaker au bord mer. Dans la bande d'inflow, melange la vitesse horizontale vers
+    // l'onshore SWE (plus fort tout au bord) + rappel vers la surface incidente -> l'onde entre,
+    // shoale sur la pente bathymetrique et plonge.
+    if(inOn==1){
+        int gi=int(floor(g.x)), gk=int(floor(g.z));
+        int dist; if(seaSide==0) dist=gi; else if(seaSide==1) dist=nx-1-gi;
+                  else if(seaSide==2) dist=gk; else dist=nz-1-gk;
+        if(dist>=0 && dist<inletBand){
+            int col = clamp((seaSide<2)?gk:gi, 0, alongLen-1);
+            float un2=inflow[2*col], surfY=inflow[2*col+1];
+            float t = inGain * (1.0 - float(dist)/float(inletBand));
+            nv.xz = mix(nv.xz, onshore.xz*un2, t);
+            if(wp.y < surfY) nv.y += inLift*(surfY-wp.y)*dt;
+        }
+    }
+    if(any(isnan(nv))||any(isinf(nv))) nv=vec3(0.0);   // garde-fou : solveur qui derape -> pas de NaN propage
+    float sp=length(nv); if(sp>maxSpeed) nv*=maxSpeed/sp;
+    wp += nv*dt;
+    // bornes du domaine (reste a l'interieur des murs solides i/k = 0 et n-1 ; haut libre)
+    float lox=origin.x+1.001*h, hix=origin.x+(float(nx)-1.001)*h;
+    float loz=origin.z+1.001*h, hiz=origin.z+(float(nz)-1.001)*h;
+    if(wp.x<lox){wp.x=lox; if(nv.x<0.0)nv.x=0.0;} if(wp.x>hix){wp.x=hix; if(nv.x>0.0)nv.x=0.0;}
+    if(wp.z<loz){wp.z=loz; if(nv.z<0.0)nv.z=0.0;} if(wp.z>hiz){wp.z=hiz; if(nv.z>0.0)nv.z=0.0;}
+    float loy=origin.y+0.5*h;
+    if(wp.y<loy){wp.y=loy; if(nv.y<0.0)nv.y=0.0;}
+    // collision fond (bathymetrie)
+    float gh=groundAt(wp);
+    if(wp.y<gh+0.5*h){ wp.y=gh+0.5*h; if(nv.y<0.0) nv.y=0.0; }
+    pos[p]=vec4(wp,1.0); vel[p]=vec4(nv,0.0);
+}

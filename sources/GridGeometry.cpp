@@ -228,7 +228,7 @@ void GridGeometry::initGridGeometry() {
     arrayBuf.allocate(vertices.data(), static_cast<int>(vertices.size()) * sizeof(GridVertexData));
 
     indexBuf.bind();
-    indexBuf.allocate(indices.data(), static_cast<int>(indices.size()) * sizeof(GLushort));
+    indexBuf.allocate(indices.data(), static_cast<int>(indices.size()) * sizeof(GLuint));
 }
 
 void GridGeometry::drawGridGeometry(QOpenGLShaderProgram* program) {
@@ -279,7 +279,7 @@ void GridGeometry::drawGridGeometry(QOpenGLShaderProgram* program) {
     bindTextureWithCheck(gTextureHeight2, GL_TEXTURE3, "gTextureHeight2", 3);
     bindTextureWithCheck(gTextureHeight3, GL_TEXTURE4, "gTextureHeight3", 4);
 
-    glDrawElements(GL_TRIANGLES, indexBuf.size() / sizeof(GLushort), GL_UNSIGNED_SHORT, nullptr);
+    glDrawElements(GL_TRIANGLES, indexBuf.size() / sizeof(GLuint), GL_UNSIGNED_INT, nullptr);
 
     arrayBuf.release();
     indexBuf.release();
@@ -294,7 +294,7 @@ QVector3D GridGeometry::getVertex(int index) const {
     return vertices[index].position;
 }
 
-GLushort GridGeometry::getIndex(int index) const {
+GLuint GridGeometry::getIndex(int index) const {
     if (index < 0 || index >= static_cast<int>(indices.size())) {
         return 0; 
     }

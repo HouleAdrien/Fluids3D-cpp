@@ -12,6 +12,7 @@ public:
            QVector3D front = QVector3D(0.0f, 0.0f,1.0f));
 
     QMatrix4x4 GetViewMatrix() const;
+    void LookAt(const QVector3D& target);   // oriente la cam vers target via Yaw/Pitch (survit a InvertPitch)
     QVector3D Position;
     void ProcessKeyboard(int key, float deltaTime);
     void ProcessMouseMovement(float xoffset, float yoffset, bool constrainPitch = true);

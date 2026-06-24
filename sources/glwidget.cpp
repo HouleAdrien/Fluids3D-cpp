@@ -3,6 +3,8 @@
 #include <QOpenGLShaderProgram>
 #include <QCoreApplication>
 #include <math.h>
+#include <cmath>
+#include <algorithm>
 #include <cstdlib>  // For rand() and srand()
 #include <ctime>    // For time()
 #include <QPainter>
@@ -129,6 +131,7 @@ void GLWidget::cleanup()
         waterFrameBuffers = nullptr;
     }
     delete swefluid;          swefluid = nullptr;
+    delete m_flip;            m_flip = nullptr;
     delete grid;              grid = nullptr;
     delete camera;            camera = nullptr;
 
@@ -222,9 +225,21 @@ void GLWidget::initializeGL()
 
     grid_program->release();
 
-    grid = new GridGeometry(200,200,TerrainType::Beach);
+    grid = new GridGeometry(300,300,TerrainType::Beach);   // scale-up : domaine plus large, pente plus douce -> les vagues ont la place de shoaler
 
     swefluid = new SWEFluid(grid,18);
+    readTuning();    // capte les defauts/env du 1er objet dans m_tuning (sans les ecraser)
+
+    // Mode B (Etape 0) : solveur volumetrique. initializeGL() peut etre rappele (recreation du
+    // contexte) -> on recree proprement. FLUIDS_BREAKMODE=1 force le Mode B (utile en capture).
+    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);
+    m_flip->setSWE(swefluid);   // AVANT init() : le seed remplit jusqu'a la surface de la lame SWE
+    m_flip->init();
+    m_flipSolo = (qEnvironmentVariable("FLUIDS_FLIP_KEEPOCEAN") != "1");
+    if (qEnvironmentVariable("FLUIDS_BREAKMODE").toInt() == 1) {
+        m_tuning.breakMode = 1;
+        swefluid->setBreakMode(BreakMode::TallCellFlip);
+    }
 
     camera= new Camera({100,20,100});
     m_view =  camera->GetViewMatrix();
@@ -265,6 +280,39 @@ void GLWidget::initializeGL()
     sunVBO.allocate(sunVertices, sizeof(sunVertices));
     sunVAO.release();
 
+    // U5/Phase3 : programme du rouleau deferlant (whitewater).
+    m_rollerProgram = new QOpenGLShaderProgram;
+    m_rollerProgram->addShaderFromSourceFile(QOpenGLShader::Vertex,   ":/wave_roller_vshader.glsl");
+    m_rollerProgram->addShaderFromSourceFile(QOpenGLShader::Fragment, ":/wave_roller_fshader.glsl");
+    if (!m_rollerProgram->link())
+        qWarning() << "Roller program link FAIL" << m_rollerProgram->log();
+
+    // §1B : programme du spray (point sprites additifs). Source inline : ~15 lignes, pas de
+    // fichier/qrc dedie. ponytail: promouvoir en .glsl si ca grossit.
+    m_sprayProgram = new QOpenGLShaderProgram;
+    m_sprayProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, R"(#version 150
+in vec3 vertex;
+in float life;
+uniform mat4 mvp_matrix;
+uniform float pointScale;
+out float v_life;
+void main(){
+    gl_Position = mvp_matrix * vec4(vertex,1.0);
+    v_life = life;
+    gl_PointSize = clamp(pointScale*(1.0-0.5*life)/gl_Position.w, 2.0, 40.0);
+})");
+    m_sprayProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, R"(#version 150
+in float v_life;
+out vec4 frag;
+void main(){
+    float r = length(gl_PointCoord - vec2(0.5));
+    if(r > 0.5) discard;
+    float a = smoothstep(0.5, 0.0, r) * (1.0 - v_life) * 0.9;  // disque doux, s'estompe avec l'age
+    frag = vec4(vec3(1.0), a);                                  // blanc ; blend additif = brillance
+})");
+    if (!m_sprayProgram->link())
+        qWarning() << "Spray program link FAIL" << m_sprayProgram->log();
+
     waterFrameBuffers = new WaterFrameBuffers();
     waterFrameBuffers->initialize();
     m_model.setToIdentity();
@@ -280,63 +328,100 @@ void GLWidget::initializeGL()
     // Mode capture : pilote par la var d'env FLUIDS_CAPTURE_DIR (voir capture.ps1).
     // !m_captureTimer : initializeGL() peut etre rappele si le contexte GL est recree
     // au premier affichage -> on n'arme la capture (et la vague) qu'une seule fois.
+    // Debug : heatmap d'amplitude des vagues (FLUIDS_DEBUG_HEIGHT=1).
+    m_debugHeight = (qEnvironmentVariable("FLUIDS_DEBUG_HEIGHT") == "1");
+
     m_captureDir = qEnvironmentVariable("FLUIDS_CAPTURE_DIR");
-    if (!m_captureDir.isEmpty() && !m_captureTimer) {
-        QDir().mkpath(m_captureDir);
-        // Vague deterministe au centre -> mouvement reproductible (test de parite CPU/GPU).
-        // Demontre le batteur : vagues regulieres entrant depuis la mer (bord auto-detecte).
+    if (!m_captureDir.isEmpty()) {
+        bool ok = false;
+        int s = qEnvironmentVariable("FLUIDS_CAP_STEPS").toInt(&ok); if (ok && s > 0) m_capSteps = s;
+        int n = qEnvironmentVariable("FLUIDS_CAP_SHOTS").toInt(&ok); if (ok && n > 0) m_capShots = n;
+        m_capSeek = (qEnvironmentVariable("FLUIDS_CAP_SEEK") == "1");
+        // initializeGL() peut etre rappele (recreation du contexte GL) -> swefluid est
+        // reconstruit a chaque fois. On (re)active donc le batteur sur l'objet COURANT a
+        // chaque appel, sinon la 2e init le laisse desactive et la capture filme une mer plate.
         swefluid->SetCurrentEnabled(true);
+        // Calibration capture : amplitude/ratio de deferlement reglables sans recompiler -> on peut
+        // filmer une scene qui DEFERLE vraiment (rouleau + spray + ecume) au lieu de la mer marginale.
+        float a  = qEnvironmentVariable("FLUIDS_CAP_AMP").toFloat(&ok);        if (ok && a  > 0) SetWaveAmplitude(a);
+        float br = qEnvironmentVariable("FLUIDS_CAP_BREAKRATIO").toFloat(&ok); if (ok && br > 0) SetBreakRatio(br);
+        int   bm = qEnvironmentVariable("FLUIDS_CAP_BREAKMODE").toInt(&ok);    if (ok && bm >= 0) SetBreakMode(bm); // 0=rouleau A, 1=FLIP B
         swefluid->updateVertexBuffer();
-        // Capture deterministe : on pilote la simu pas-a-pas dans runCaptureStep (nombre
-        // de pas FIXE par image) au lieu du timer wall-clock, pour que CPU et GPU evoluent
-        // a l'identique (test de parite fiable, independant du frame rate).
-        if (m_simTimer) m_simTimer->stop();
-        m_captureTimer = new QTimer(this);
-        connect(m_captureTimer, &QTimer::timeout, this, [this] { runCaptureStep(); });
-        m_captureTimer->start(100);
-        qDebug() << "[CAPTURE] actif ->" << m_captureDir;
+        if (!m_captureTimer) {
+            QDir().mkpath(m_captureDir);
+            // Capture deterministe : on pilote la simu pas-a-pas dans runCaptureStep (nombre
+            // de pas FIXE par image) au lieu du timer wall-clock -> evolution independante du
+            // frame rate (captures reproductibles).
+            if (m_simTimer) m_simTimer->stop();
+            m_captureTimer = new QTimer(this);
+            connect(m_captureTimer, &QTimer::timeout, this, [this] { runCaptureStep(); });
+            m_captureTimer->start(100);
+            qDebug() << "[CAPTURE] actif ->" << m_captureDir;
+        }
     }
 }
 
 void GLWidget::runCaptureStep() {
-    const int total = 10;                       // 2 tours sur 5 angles -> montre le mouvement
     const float cx = swefluid->gridWidth  * 0.5f;
     const float cz = swefluid->gridDepth  * 0.5f;
-    const QVector3D center(cx, float(swefluid->BaseWaterHeight), cz);
-    const QVector3D poses[5] = {
-        {cx,         80.f,  cz + 200.f},        // face
-        {cx + 200.f, 80.f,  cz        },        // cote
-        {cx + 150.f, 110.f, cz + 150.f},        // diagonale haute
-        {cx + 60.f,  25.f,  cz + 210.f},        // rasant
-        {cx + 40.f,  220.f, cz        },        // plongee
-    };
-    // Avance la simu d'un nombre FIXE de pas avant chaque image (deterministe).
-    // NB: au-dela de ~1000 pas cumules la SWE nue sur-raidit au rivage et explose
-    //  (front mouille/sec) -> traite en Phase 3 (deferlement depth-limited).
-    const int kStepsPerShot = 80;
-    makeCurrent();
+    QVector3D center(cx, float(swefluid->BaseWaterHeight), cz);
     const float dt = getFluidDeltaTime();
-    for (int s = 0; s < kStepsPerShot; ++s)
-        swefluid->ShallowWaterStep(dt);
-    if (swefluid->usesGPU()) swefluid->updateDrawBufferGPU();
-    else                     swefluid->updateVertexBuffer();
+
+    makeCurrent();
+
+    auto advance = [&](int steps){
+        for (int s = 0; s < steps; ++s) swefluid->ShallowWaterStep(dt);
+        swefluid->updateDrawBufferGPU();
+        swefluid->updateBreakingWaves(steps * dt);   // temps sim REEL ecoule (suivi du front)
+        // Mode B (Etape 0) : avance le solveur volumetrique en phase avec la capture.
+        if (m_tuning.breakMode == 1 && m_flip) {
+            swefluid->syncFieldFromGPU();   // Etape 2 : champ SWE frais pour l'inflow FLIP
+            for (int s = 0; s < steps; ++s) m_flip->step(0.016f);
+        }
+    };
+
+    // Seek (1re image) : avance jusqu'au 1er deferlement pour cadrer un break (FLUIDS_CAP_SEEK=1).
+    if (m_capSeek && m_captureShot == 0) {
+        int seek = 0;
+        while (!swefluid->hasRoller() && seek < 6000) { advance(m_capSteps); seek += m_capSteps; }
+        qDebug() << "[CAPTURE] seek deferlement apres" << seek << "pas";
+    } else {
+        advance(m_capSteps);
+    }
     doneCurrent();
     time += getShaderDeltaTime();
 
-    camera->Position = poses[m_captureShot % 5];
+    // Camera : orbite basse et rapprochee autour du centre (vue rasante de la zone de surf,
+    // assez pres pour voir le relief et le rouleau). ~1 tour sur toute la sequence.
+    // Cadre le break : vise le centroide du rouleau (sinon on regarde le centre de grille = eau plate).
+    if (m_tuning.breakMode == 1 && m_flip) {        // Mode B : cadre la dalle (pas le centre de grille)
+        QVector3D fc = m_flip->centroid(); center.setX(fc.x()); center.setZ(fc.z());
+    } else if (swefluid->hasRoller()) { QVector3D rc = swefluid->rollerCentroid(); center.setX(rc.x()); center.setZ(rc.z()); }
+    const float ang   = 6.2831853f * float(m_captureShot) / float(m_capShots);
+    // Cadrage reglable (FLUIDS_CAP_RADIUS en cellules, FLUIDS_CAP_HEIGHT au-dessus du repos) pour
+    // une vue rapprochee de profil de la zone de surf (juger l'enroulement du rouleau).
+    bool okR=false, okH=false;
+    float rEnv = qEnvironmentVariable("FLUIDS_CAP_RADIUS").toFloat(&okR);
+    float hEnv = qEnvironmentVariable("FLUIDS_CAP_HEIGHT").toFloat(&okH);
+    const float radius= okR && rEnv>0 ? rEnv : 0.46f * float(std::max(swefluid->gridWidth, swefluid->gridDepth));
+    const float hgt   = float(swefluid->BaseWaterHeight) + (okH ? hEnv : 14.0f);
+    camera->Position  = center + QVector3D(radius * std::cos(ang), hgt - center.y(), radius * std::sin(ang));
     camera->LookAt(center);
 
     const QString f = QString("%1/shot_%2.png")
                           .arg(m_captureDir)
                           .arg(m_captureShot, 2, 10, QLatin1Char('0'));
     grabFramebuffer().save(f);
-    qDebug() << "[CAPTURE]" << f << "pose" << (m_captureShot % 5) << "|" << swefluid->fieldStats();
+    qDebug() << "[CAPTURE]" << f << "|" << swefluid->fieldStats()
+             << "| roller" << (swefluid->hasRoller() ? "OUI" : "non")
+             << "| spray" << swefluid->sprayCount();
 
-    if (++m_captureShot >= total) {
-        m_captureTimer->stop();
-        if (m_simTimer) m_simTimer->stop();   // evite un timeout en file pendant le teardown
-        qDebug() << "[CAPTURE] termine," << total << "images.";
+    if (++m_captureShot >= m_capShots) {
+        if (m_captureTimer) { m_captureTimer->stop(); m_captureTimer->disconnect(); }
+        if (m_simTimer)     { m_simTimer->stop();     m_simTimer->disconnect(); }
+        qDebug() << "[CAPTURE] termine," << m_capShots << "images.";
         QCoreApplication::quit();
+        return;
     }
 }
 
@@ -446,6 +531,16 @@ void GLWidget::paintGL() {
     QSize viewportSize = this->size();
     glViewport(0, 0, viewportSize.width(), viewportSize.height());
     RenderScene(true, {0, -1, 0, 10000});
+
+    // Mode B (Etape 0) : surfacage screen-space du solveur volumetrique, compose PAR-DESSUS la
+    // scene (compositing fin avec l'eau planaire = reporte post-Etape 0). Densite du pixel ratio
+    // ecran pris en compte (HiDPI) pour des FBO a la bonne taille.
+    if (m_tuning.breakMode == 1 && m_flip && m_flip->ready()) {
+        const qreal dpr = devicePixelRatioF();
+        const int pw = int(viewportSize.width()  * dpr), ph = int(viewportSize.height() * dpr);
+        m_flip->render(m_projection, camera->GetViewMatrix(), camera->Position,
+                       cubemapTexture, defaultFramebufferObject(), pw, ph);
+    }
 }
 
 
@@ -457,8 +552,12 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     m_view = camera->GetViewMatrix();
 
+    // Mode B "solo" : on n'affiche PAS l'eau planaire (la SWE tourne toujours en fond mais le
+    // compositing dalle<->plan est reporte) -> le combo "Type de deferlement" sert de bascule
+    // A (plan + tube) / B (FLIP seul). FLUIDS_FLIP_KEEPOCEAN=1 reaffiche les deux.
+    const bool drawPlanar = !(m_tuning.breakMode == 1 && m_flipSolo);
 
-    if(withWater){
+    if(withWater && drawPlanar){
         m_program->bind();
 
         // Mise à jour de la matrice MVP (Model-View-Projection)
@@ -473,10 +572,22 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D , waterFrameBuffers->getRefractionTexture());
         m_program->setUniformValue(cameraposloc, camera->Position);
+        m_program->setUniformValue("debugHeight", m_debugHeight ? 1 : 0);
+        m_program->setUniformValue("waterBase", static_cast<float>(swefluid->BaseWaterHeight));
         // Dessin de la grille
         swefluid->drawGridGeometry(m_program);
 
         m_program->release();
+
+        // U5/Phase3 : rouleau deferlant par-dessus l'eau (whitewater, translucide).
+        if (m_rollerProgram && swefluid->hasRoller()) {
+            m_rollerProgram->bind();
+            m_rollerProgram->setUniformValue("mvp_matrix", m_projection * m_view * m_model);
+            m_rollerProgram->setUniformValue("normal_matrix", m_model.normalMatrix());
+            m_rollerProgram->setUniformValue("light_position", sunPosition);
+            swefluid->drawWaveRoller(m_rollerProgram);
+            m_rollerProgram->release();
+        }
     }
 
     //render grid
@@ -529,6 +640,22 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     glDrawArrays(GL_TRIANGLES, 0, sizeof(sunVertices) / (3 * sizeof(float))); // Using the size of sunVertices array
     sunVAO.release();
     m_sunProgram->release();
+
+    // §1B : spray EN DERNIER (apres skybox/soleil) -> blend additif par-dessus le ciel deja rendu
+    // (sinon les gouttelettes au-dessus de l'horizon s'additionnent a la couleur de clear sombre =
+    // points noirs). Test de profondeur ON (occlusion par la vague) mais ecriture OFF (translucide).
+    if (withWater && m_sprayProgram && swefluid->hasSpray()) {
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        m_sprayProgram->bind();
+        m_sprayProgram->setUniformValue("mvp_matrix", m_projection * m_view * m_model);
+        m_sprayProgram->setUniformValue("pointScale", 600.0f);
+        swefluid->drawSpray(m_sprayProgram);
+        m_sprayProgram->release();
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+    }
     // No update() here: repaints are scheduled by updateSimulation() (timer-driven).
 }
 
@@ -611,11 +738,15 @@ void GLWidget::updateSimulation() {
     for (int i = 0; i < m_swSubSteps; ++i) {
         swefluid->ShallowWaterStep(dt);
     }
-    if (swefluid->usesGPU()) {
-        // Zero-copy : le compute ecrit directement le VBO une fois par frame.
-        swefluid->updateDrawBufferGPU();
-    } else {
-        m_needsBufferUpload = true;   // CPU : paintGL re-uploadera le VBO depuis vertices.
+    // Zero-copy : le compute ecrit directement le VBO une fois par frame.
+    swefluid->updateDrawBufferGPU();
+    // U5/Phase3 : construit le rouleau deferlant a partir des fronts (1x / frame, contexte courant).
+    swefluid->updateBreakingWaves(m_swSubSteps * dt);   // temps sim REEL ecoule (suivi du front)
+    // Mode B (Etape 0) : pas du solveur volumetrique (vague scriptee, decouplee de la SWE).
+    if (m_tuning.breakMode == 1 && m_flip) {
+        swefluid->syncFieldFromGPU();   // Etape 2 : champ SWE frais pour l'inflow FLIP
+        const float dtF = 0.016f * simulationSpeed;
+        for (int i = 0; i < 2; ++i) m_flip->step(dtF);
     }
     doneCurrent();
 
@@ -720,12 +851,6 @@ void GLWidget::mouseMoveEvent(QMouseEvent *event) {
 
 
 void GLWidget::keyPressEvent(QKeyEvent *event) {
-    if (event->key() == Qt::Key_T) {
-       // swefluid->CreateInitialWave(Border::East);
-       // swefluid->updateVertexBuffer();
-        //   update();
-    }
-
     if (event->key() == Qt::Key_H) {
         srand(::time(NULL));
 
@@ -791,6 +916,7 @@ void GLWidget::ChangeTerrain(int index){
 }
 
 void GLWidget::SetCurrentEnabled(bool enabled) {
+    m_wavesEnabled = enabled;   // memorise pour RebuildMesh (qui recree swefluid)
     if (swefluid) {
         swefluid->SetCurrentEnabled(enabled);
     }
@@ -814,6 +940,33 @@ void GLWidget::SetSimulationSpeed(float speed) {
     simulationSpeed = speed;
 }
 
+// Amorce m_tuning depuis swefluid : capte les defauts (et les FLUIDS_* lus au constructeur)
+// pour que les sliders demarrent sur les bonnes valeurs sans ecraser l'env.
+void GLWidget::readTuning() {
+    if (!swefluid) return;
+    m_tuning.amplitude   = swefluid->waveAmplitude();
+    m_tuning.frequency   = swefluid->waveFrequency();
+    m_tuning.crestLambda = swefluid->crestLambda();
+    m_tuning.breakRatio  = swefluid->breakDepthRatio();
+    m_tuning.sheetLead   = swefluid->sheetLead();
+    m_tuning.sheetLaunch = swefluid->sheetLaunch();
+    m_tuning.sheetLife   = swefluid->sheetLife();
+    m_tuning.breakMode   = static_cast<int>(swefluid->breakMode());
+}
+
+// Pousse le tuning IHM courant vers swefluid (apres un RebuildMesh qui recree l'objet).
+void GLWidget::applyTuning() {
+    if (!swefluid) return;
+    swefluid->setWaveAmplitude(m_tuning.amplitude);
+    swefluid->setWaveFrequency(m_tuning.frequency);
+    swefluid->setCrestLambda(m_tuning.crestLambda);
+    swefluid->setBreakDepthRatio(m_tuning.breakRatio);
+    swefluid->setSheetLead(m_tuning.sheetLead);
+    swefluid->setSheetLaunch(m_tuning.sheetLaunch);
+    swefluid->setSheetLife(m_tuning.sheetLife);
+    swefluid->setBreakMode(static_cast<BreakMode>(m_tuning.breakMode));
+}
+
 void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize) {
     // Sauvegarder les nouveaux paramètres
     currentResolutionWidth = resolutionWidth;
@@ -834,6 +987,10 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
     // CORRECTION : GridGeometry prend la RÉSOLUTION, pas la taille !
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
     swefluid = new SWEFluid(grid, 18);
+    swefluid->SetCurrentEnabled(m_wavesEnabled);   // re-applique le batteur sur le nouvel objet
+    applyTuning();                                 // re-applique le tuning IHM (vagues/rouleau)
+    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f);  // Mode B suit la nouvelle grille
+    m_flip->setSWE(swefluid); m_flip->init();
     doneCurrent();
 
     // Forcer un rafraîchissement

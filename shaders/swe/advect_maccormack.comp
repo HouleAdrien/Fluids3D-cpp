@@ -1,0 +1,57 @@
+#version 430
+// Passe 2 du MacCormack (la passe 1 = advect.comp standard, qui produit phi^ = forward).
+// Corrige la diffusion du semi-lagrangien : on advecte phi^ en arriere (phi~), l'erreur
+// (phi - phi~)/2 sert a corriger phi^, le tout borne (limiteur) au min/max des cellules
+// sources pour rester stable. Applique a la hauteur ET a la vitesse.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly  buffer Hsrc { float hSrc[]; };   // phi original
+layout(std430, binding=1) readonly  buffer Vsrc { vec2  vSrc[]; };
+layout(std430, binding=2) readonly  buffer Hhat { float hHat[]; };   // phi^ (forward advecte)
+layout(std430, binding=3) readonly  buffer Vhat { vec2  vHat[]; };
+layout(std430, binding=4) writeonly buffer Hdst { float hDst[]; };
+layout(std430, binding=5) writeonly buffer Vdst { vec2  vDst[]; };
+uniform int gridWidth, gridDepth; uniform float dt;
+uniform float macStrength;   // 0 = semi-lagrangien pur (lisse, comme le CPU d'origine), 1 = MacCormack plein
+
+int idx(int x,int z){ return z*gridWidth+x; }
+
+// 4 coins + poids bilineaires autour de (x,z), bornes a la grille.
+void corners(float x, float z, out int c00, out int c10, out int c01, out int c11,
+             out float fx, out float fz) {
+    int x0=clamp(int(floor(x)),0,gridWidth-1), x1=clamp(x0+1,0,gridWidth-1);
+    int z0=clamp(int(floor(z)),0,gridDepth-1), z1=clamp(z0+1,0,gridDepth-1);
+    fx=x-float(x0); fz=z-float(z0);
+    c00=z0*gridWidth+x0; c10=z0*gridWidth+x1; c01=z1*gridWidth+x0; c11=z1*gridWidth+x1;
+}
+
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1){ hDst[c]=hSrc[c]; vDst[c]=vSrc[c]; return; }
+
+    vec2 u = vSrc[c];
+
+    // phi~ = advect arriere de phi^ (meme vitesse, dt inverse).
+    int b00,b10,b01,b11; float bfx,bfz;
+    corners(float(i)+dt*u.x, float(j)+dt*u.y, b00,b10,b01,b11,bfx,bfz);
+    float hTilde = mix(mix(hHat[b00],hHat[b10],bfx), mix(hHat[b01],hHat[b11],bfx), bfz);
+    vec2  vTilde = mix(mix(vHat[b00],vHat[b10],bfx), mix(vHat[b01],vHat[b11],bfx), bfz);
+
+    // Correction MacCormack, dosee par macStrength (0 -> semi-lagrangien lisse, sans subwaves).
+    float hC = hHat[c] + macStrength*0.5*(hSrc[c]-hTilde);
+    vec2  vC = vHat[c] + macStrength*0.5*(vSrc[c]-vTilde);
+
+    // Limiteur : borner au min/max des cellules sources du backtrace FORWARD -> pas d'overshoot.
+    int f00,f10,f01,f11; float ffx,ffz;
+    corners(float(i)-dt*u.x, float(j)-dt*u.y, f00,f10,f01,f11,ffx,ffz);
+    float hmin=min(min(hSrc[f00],hSrc[f10]),min(hSrc[f01],hSrc[f11]));
+    float hmax=max(max(hSrc[f00],hSrc[f10]),max(hSrc[f01],hSrc[f11]));
+    hC=clamp(hC,hmin,hmax);
+    vec2 vlo=min(min(vSrc[f00],vSrc[f10]),min(vSrc[f01],vSrc[f11]));
+    vec2 vhi=max(max(vSrc[f00],vSrc[f10]),max(vSrc[f01],vSrc[f11]));
+    vC=clamp(vC,vlo,vhi);
+
+    if(u.x==0.0 && u.y==0.0) hC=hSrc[c];   // meme garde wet/dry que advect.comp
+    hDst[c]=hC; vDst[c]=vC;
+}

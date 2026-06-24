@@ -1,0 +1,64 @@
+#version 430
+// Zero-copy : ecrit directement le resultat de la simu GPU dans le VBO dessine
+// (le buffer de sommets compacte des cellules mouillees). Plus de readback CPU.
+// Le VBO est un interleave de VertexData = 16 floats serres par sommet :
+//   pos(0,1,2) normal(3,4,5) texCoord(6,7) waterHeight(8) velocity(9,10)
+//   groundHeight(11) fluidHeight(12) isBorder(13) adjacentheight(14) isWaveFront(15)
+// On ne touche que les champs dynamiques ; pos.x/z, texCoord, ground, isBorder
+// restent a leur valeur d'init.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly buffer Height   { float h[];   };
+layout(std430, binding=1) readonly buffer Velocity { vec2  vel[]; };
+layout(std430, binding=2) readonly buffer Ground   { float ground[]; };
+layout(std430, binding=3) readonly buffer Normal   { vec4  nrm[]; };
+layout(std430, binding=4) readonly buffer Map      { int   cellToVertex[]; };
+layout(std430, binding=5)          buffer VBO      { float vd[]; };
+layout(std430, binding=6) readonly buffer Foam     { float foam[]; }; // Layer 2 : ecume advectee [0,1]
+uniform int gridWidth, gridDepth;
+// U5/Phase3 : detection de deferlement (breaker index bathymetrique).
+uniform float base;             // BaseWaterHeight (niveau au repos)
+uniform float breakDepthRatio;  // breaker index : deferle si profondeur au repos < ratio * waveH
+uniform int   waveBorder;       // bord du batteur (0=S,1=E,2=W,3=N) -> exclu (surface imposee)
+uniform int   inletDepth;       // epaisseur de la bande du batteur
+
+int idx(int x,int z){ return z*gridWidth+x; }
+float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=j*gridWidth+i;
+    int vi=cellToVertex[c];
+    if(vi<0) return;                 // cellule seche ou bord fige -> non ecrite
+    int b=vi*16;
+    float wh=h[c];
+    float fluid=wh+ground[c];
+    if(fluid < ground[c]){ wh=0.0; fluid=ground[c]+0.1; }  // l'eau ne traverse pas le fond
+
+    // --- Detection de deferlement : breaker index bathymetrique (depth-limited) ---
+    // Critere PHYSIQUE (type McCowan H/d ~ 0.78) : une vague deferle quand la profondeur au
+    // repos devient petite devant la hauteur de vague -> stillDepth < ratio * waveH. On exige
+    // en plus que le front AVANCE (gradH . u < 0) pour ne garder que la face avant. Pas de
+    // seuil de hauteur arbitraire : c'est la bathymetrie qui decide.
+    float fr = 0.0;
+    // Exclut la bande du batteur (surface imposee, pas un vrai deferlement).
+    bool inInlet = (waveBorder==3 && j<inletDepth) || (waveBorder==0 && j>=gridDepth-inletDepth)
+                || (waveBorder==2 && i<inletDepth) || (waveBorder==1 && i>=gridWidth-inletDepth);
+    if(!inInlet && i>=1 && i<gridWidth-1 && j>=1 && j<gridDepth-1){
+        vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
+                          (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
+        float waveH      = fluid - base;        // surface au-dessus du repos (~ amplitude)
+        float stillDepth = base - ground[c];    // profondeur au repos
+        bool advancing   = dot(gradH, vel[c]) < 0.0;
+        if(waveH > 0.0 && advancing && stillDepth < breakDepthRatio * waveH) fr = 1.0;
+    }
+
+    vd[b+1]=fluid;                                   // position.y
+    vd[b+3]=nrm[c].x; vd[b+4]=nrm[c].y; vd[b+5]=nrm[c].z;  // normal
+    vd[b+8]=wh;                                      // waterHeight
+    vd[b+9]=vel[c].x; vd[b+10]=vel[c].y;             // velocity
+    vd[b+12]=fluid;                                  // fluidHeight
+    // Layer 2 : le slot isWaveFront porte desormais l'ECUME continue [0,1] (advectee + decroissante),
+    // avec un plancher au front qui deferle (fr) pour un whitewater immediat des la detection.
+    vd[b+15]=max(foam[c], fr*0.7);                   // ecume (ex-isWaveFront binaire)
+}

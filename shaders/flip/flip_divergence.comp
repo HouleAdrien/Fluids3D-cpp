@@ -1,0 +1,43 @@
+#version 430
+// Divergence des cellules fluides (faces touchant un solide = flux nul) + remise a zero de p.
+layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+layout(std430,binding=0) readonly buffer VU { float velU[]; };
+layout(std430,binding=1) readonly buffer VV { float velV[]; };
+layout(std430,binding=2) readonly buffer VW { float velW[]; };
+layout(std430,binding=3) readonly buffer CT { int cellType[]; };
+layout(std430,binding=4) buffer DIV { float divg[]; };
+layout(std430,binding=5) buffer PR  { float pres[]; };
+layout(std430,binding=6) readonly buffer CNT { int pcount[]; }; // particules/cellule
+layout(std430,binding=7) readonly buffer SRF { float surf[]; }; // C1 : surface SWE par colonne (Y monde)
+uniform int nx,ny,nz; uniform float h;
+uniform float ppc, volStiff;   // densite au repos + raideur du controle de volume
+uniform int hydro; uniform float gdt, originY;   // C1 : warm-start hydrostatique (gdt=gravity*dt<0)
+int cIdx(int i,int j,int k){ return i + nx*(j + ny*k); }
+int uIdx(int i,int j,int k){ return i + (nx+1)*(j + ny*k); }
+int vIdx(int i,int j,int k){ return i + nx*(j + (ny+1)*k); }
+int wIdx(int i,int j,int k){ return i + nx*(j + ny*k); }
+bool solid(int i,int j,int k){ return cellType[cIdx(i,j,k)]==2; }
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y), k=int(gl_GlobalInvocationID.z);
+    if(i>=nx||j>=ny||k>=nz) return;
+    int c=cIdx(i,j,k);
+    // C1/3.1 : estimation initiale hydrostatique p ~ -(gdt/h)(eta - y) pour les cellules fluides ->
+    // la projection ne corrige que la partie non-hydrostatique (convergence acceleree). hydro=0 -> 0.
+    if(hydro==1 && cellType[c]==1){
+        float yC=originY+(float(j)+0.5)*h; float eta=surf[i+nx*k];
+        pres[c]=max(0.0, -(gdt/h)*(eta-yC));
+    } else pres[c]=0.0;
+    if(cellType[c]!=1){ divg[c]=0.0; return; }
+    // cellules fluides toujours interieures (les bords sont solides) -> voisins valides
+    float uR = solid(i+1,j,k)?0.0:velU[uIdx(i+1,j,k)];
+    float uL = solid(i-1,j,k)?0.0:velU[uIdx(i,j,k)];
+    float vT = solid(i,j+1,k)?0.0:velV[vIdx(i,j+1,k)];
+    float vB = solid(i,j-1,k)?0.0:velV[vIdx(i,j,k)];
+    float wF = solid(i,j,k+1)?0.0:velW[wIdx(i,j,k+1)];
+    float wB = solid(i,j,k-1)?0.0:velW[wIdx(i,j,k)];
+    // Controle de volume (anti-clumping FLIP) : une cellule sur-remplie (densite>1) recoit une
+    // divergence cible positive -> la projection la fait se DILATER, recomblant les cellules
+    // videes par l'agglutination. Seulement sur-rempli (max(.,0)) pour ne jamais aspirer de l'air.
+    float dens = ppc>0.0 ? float(pcount[c])/ppc : 1.0;
+    divg[c] = (uR-uL + vT-vB + wF-wB)/h - volStiff*max(dens-1.0, 0.0);
+}

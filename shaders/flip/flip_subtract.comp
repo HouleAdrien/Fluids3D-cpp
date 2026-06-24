@@ -1,0 +1,30 @@
+#version 430
+// Soustrait le gradient de pression aux faces -> champ a divergence nulle.
+// Lance 3x (comp=0/1/2 pour u/v/w) avec le buffer de vitesse de la composante lie au binding 0.
+// Face entre deux cellules : solide d'un cote -> vel=0 ; au moins une fluide -> vel -= dp/h.
+layout(local_size_x=256) in;
+layout(std430,binding=0) buffer VX { float velX[]; };
+layout(std430,binding=1) readonly buffer CT { int cellType[]; };
+layout(std430,binding=2) readonly buffer PR { float pres[]; };
+uniform int nx,ny,nz; uniform float h; uniform int comp; uniform int faceCount;
+int cIdx(int i,int j,int k){ return i + nx*(j + ny*k); }
+void main(){
+    uint f=gl_GlobalInvocationID.x; if(f>=uint(faceCount)) return;
+    int i,j,k,ax,ay,az;          // (i,j,k)=face ; (ax,ay,az)=cellule "B" cote +, "A" = B-axe
+    if(comp==0){ int W=nx+1; i=int(f)%W; j=(int(f)/W)%ny; k=int(f)/(W*ny); ax=1;ay=0;az=0;
+                 if(i==0||i==nx){ velX[f]=0.0; return; } }
+    else if(comp==1){ int H=ny+1; i=int(f)%nx; j=(int(f)/nx)%H; k=int(f)/(nx*H); ax=0;ay=1;az=0;
+                 if(j==0||j==ny){ velX[f]=0.0; return; } }
+    else { i=int(f)%nx; j=(int(f)/nx)%ny; k=int(f)/(nx*ny); ax=0;ay=0;az=1;
+                 if(k==0||k==nz){ velX[f]=0.0; return; } }
+    int cB=cIdx(i,j,k);
+    int cA=cIdx(i-ax,j-ay,k-az);
+    int tA=cellType[cA], tB=cellType[cB];
+    if(tA==2||tB==2){ velX[f]=0.0; return; }
+    if(tA==1||tB==1){
+        float pA = tA==1?pres[cA]:0.0;
+        float pB = tB==1?pres[cB]:0.0;
+        velX[f] -= (pB-pA)/h;
+    }
+    // deux cellules air : on laisse (pas de fluide -> sera reecrit au prochain P2G)
+}

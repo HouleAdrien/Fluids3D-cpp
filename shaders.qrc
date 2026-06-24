@@ -1,21 +1,49 @@
 <RCC>
+    <!-- Les shaders sont ranges sur disque dans shaders/{render,swe,flip} pour la lisibilite, mais
+         l'alias garde le chemin de ressource court (":/nom") -> aucun code C++ a modifier. -->
     <qresource prefix="/">
-        <file>vshader.glsl</file>
-        <file>fshader.glsl</file>
-        <file>sun_vshader.glsl</file>
-        <file>sun_fshader.glsl</file>
-        <file>skybox_vshader.glsl</file>
-        <file>skybox_fshader.glsl</file>
-        <file>grid_vshader.glsl</file>
-        <file>grid_fshader.glsl</file>
-        <file>sphere_vshader.glsl</file>
-        <file>sphere_fshader.glsl</file>
-        <file>ray_fshader.glsl</file>
-        <file>ray_vshader.glsl</file>
-        <file>advect.comp</file>
-        <file>update_height.comp</file>
-        <file>update_velocities.comp</file>
-        <file>normals.comp</file>
-        <file>scatter.comp</file>
+        <!-- rendu scene -->
+        <file alias="vshader.glsl">shaders/render/vshader.glsl</file>
+        <file alias="fshader.glsl">shaders/render/fshader.glsl</file>
+        <file alias="sun_vshader.glsl">shaders/render/sun_vshader.glsl</file>
+        <file alias="sun_fshader.glsl">shaders/render/sun_fshader.glsl</file>
+        <file alias="skybox_vshader.glsl">shaders/render/skybox_vshader.glsl</file>
+        <file alias="skybox_fshader.glsl">shaders/render/skybox_fshader.glsl</file>
+        <file alias="grid_vshader.glsl">shaders/render/grid_vshader.glsl</file>
+        <file alias="grid_fshader.glsl">shaders/render/grid_fshader.glsl</file>
+        <file alias="sphere_vshader.glsl">shaders/render/sphere_vshader.glsl</file>
+        <file alias="sphere_fshader.glsl">shaders/render/sphere_fshader.glsl</file>
+        <file alias="ray_fshader.glsl">shaders/render/ray_fshader.glsl</file>
+        <file alias="ray_vshader.glsl">shaders/render/ray_vshader.glsl</file>
+        <file alias="wave_roller_vshader.glsl">shaders/render/wave_roller_vshader.glsl</file>
+        <file alias="wave_roller_fshader.glsl">shaders/render/wave_roller_fshader.glsl</file>
+        <!-- SWE (compute) -->
+        <file alias="advect.comp">shaders/swe/advect.comp</file>
+        <file alias="advect_maccormack.comp">shaders/swe/advect_maccormack.comp</file>
+        <file alias="update_height.comp">shaders/swe/update_height.comp</file>
+        <file alias="update_velocities.comp">shaders/swe/update_velocities.comp</file>
+        <file alias="normals.comp">shaders/swe/normals.comp</file>
+        <file alias="scatter.comp">shaders/swe/scatter.comp</file>
+        <file alias="wavemaker.comp">shaders/swe/wavemaker.comp</file>
+        <file alias="break_dissipate.comp">shaders/swe/break_dissipate.comp</file>
+        <file alias="foam.comp">shaders/swe/foam.comp</file>
+        <file alias="sponge.comp">shaders/swe/sponge.comp</file>
+        <!-- FLIP / Mode B (compute + surfacage screen-space) -->
+        <file alias="flip_clear.comp">shaders/flip/flip_clear.comp</file>
+        <file alias="flip_p2g.comp">shaders/flip/flip_p2g.comp</file>
+        <file alias="flip_normalize.comp">shaders/flip/flip_normalize.comp</file>
+        <file alias="flip_divergence.comp">shaders/flip/flip_divergence.comp</file>
+        <file alias="flip_jacobi.comp">shaders/flip/flip_jacobi.comp</file>
+        <file alias="flip_subtract.comp">shaders/flip/flip_subtract.comp</file>
+        <file alias="flip_gravity.comp">shaders/flip/flip_gravity.comp</file>
+        <file alias="flip_extrapolate.comp">shaders/flip/flip_extrapolate.comp</file>
+        <file alias="flip_reseed.comp">shaders/flip/flip_reseed.comp</file>
+        <file alias="flip_g2p.comp">shaders/flip/flip_g2p.comp</file>
+        <file alias="flip_point_vshader.glsl">shaders/flip/flip_point_vshader.glsl</file>
+        <file alias="flip_depth_fshader.glsl">shaders/flip/flip_depth_fshader.glsl</file>
+        <file alias="flip_thick_fshader.glsl">shaders/flip/flip_thick_fshader.glsl</file>
+        <file alias="flip_fullscreen_vshader.glsl">shaders/flip/flip_fullscreen_vshader.glsl</file>
+        <file alias="flip_surface_fshader.glsl">shaders/flip/flip_surface_fshader.glsl</file>
+        <file alias="flip_depth_blur_fshader.glsl">shaders/flip/flip_depth_blur_fshader.glsl</file>
     </qresource>
 </RCC>

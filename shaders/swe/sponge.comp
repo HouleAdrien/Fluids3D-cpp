@@ -1,0 +1,39 @@
+#version 430
+// Couche absorbante (sponge layer) sur les bords NON generateurs. Sans elle, le bassin est
+// ferme et reflechissant : le batteur pompe de l'energie qui rebondit sur les murs et s'accumule
+// en seiche (la "dev" grimpe sans cesse, la mer se creuse et decouvre la plage = drawback). Ici on
+// relache progressivement h vers le repos et v vers 0 sur une bande au bord -> l'energie incidente
+// SORT au lieu de s'accumuler -> houle rythmique en regime etabli.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) buffer Height   { float h[];   };
+layout(std430, binding=1) buffer Velocity { vec2  vel[]; };
+layout(std430, binding=2) readonly buffer Ground { float ground[]; };
+uniform int gridWidth, gridDepth;
+uniform int waveBorder;   // bord generateur a EXCLURE (0=S,1=E,2=W,3=N) : on n'absorbe pas la houle entrante
+uniform int band;         // epaisseur de la bande absorbante (cellules)
+uniform float base, strength, dt;
+
+int idx(int x,int z){ return z*gridWidth+x; }
+
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+
+    // distance a chacun des 4 murs ; le mur generateur est mis a l'infini (non absorbe).
+    const int BIG = 1<<20;
+    int dN = (waveBorder==3)? BIG : j;                  // mur j=0
+    int dS = (waveBorder==0)? BIG : (gridDepth-1-j);    // mur j=max
+    int dW = (waveBorder==2)? BIG : i;                  // mur i=0
+    int dE = (waveBorder==1)? BIG : (gridWidth-1-i);    // mur i=max
+    int dist = min(min(dN,dS), min(dW,dE));
+    if(dist >= band) return;                            // hors bande -> intact
+
+    // profil quadratique : 0 au bord interieur de la bande, 1 contre le mur.
+    float t = 1.0 - float(dist)/float(band);
+    float a = clamp(strength * t * t * dt, 0.0, 1.0);
+
+    int c = idx(i,j);
+    float rest = max(0.0, base - ground[c]);            // profondeur au repos
+    h[c]   = mix(h[c],   rest,       a);
+    vel[c] = mix(vel[c], vec2(0.0),  a);
+}

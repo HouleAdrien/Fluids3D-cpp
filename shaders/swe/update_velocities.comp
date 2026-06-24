@@ -4,6 +4,8 @@ layout(std430, binding=0) buffer Height   { float h[];   };
 layout(std430, binding=1) buffer Velocity { vec2  vel[]; };
 layout(std430, binding=2) readonly buffer Ground { float ground[]; };
 uniform int gridWidth, gridDepth; uniform float gravity;
+uniform float dt;         // PHYSIQUE : v += g*grad(surf)*dt (Euler explicite correct, cf. update_height)
+uniform float velClamp;   // U3 : borne |v| a velClamp * sqrt(|g|*h) (anti-explosion, sans brider la propagation)
 const float WET_EPS = 1e-3;
 int idx(int x,int z){ return z*gridWidth+x; }
 float surf(int c){ return h[c]+ground[c]; }   // surface libre = colonne + fond
@@ -25,5 +27,12 @@ void main(){
     float xGrad=(sR-sL)/2.0;
     float zGrad=(sU-sD)/2.0;
     vec2 v=vel[c];
-    v.x+=gravity*xGrad; v.y+=gravity*zGrad; vel[c]=v;
+    v.x+=gravity*xGrad*dt; v.y+=gravity*zGrad*dt;   // *dt : acceleration physique (avant: vitesse non bornee collee au clamp)
+    // U3 : MacCormack diffuse peu -> borner |v| a ~2x la vitesse d'onde locale sqrt(|g|*h)
+    // (CFL). Limiteur localise et minimal : tue les pics numeriques au rivage sans toucher
+    // aux vagues normales (en eau profonde la borne est large).
+    float vmaxLocal = velClamp * sqrt(abs(gravity) * max(h[c], WET_EPS));
+    float sp = length(v);
+    if (sp > vmaxLocal) v *= vmaxLocal / sp;
+    vel[c]=v;
 }

@@ -1,0 +1,32 @@
+#version 430
+// Un balayage Red-Black Gauss-Seidel du Poisson de pression : Laplacien(p) = div.
+// Voisin air -> p=0 (Dirichlet) ; voisin solide -> exclu (Neumann dp/dn=0).
+// RB-GS : une seule couleur (i+j+k)&1==phase par dispatch -> lit/ecrit le MEME buffer (in place),
+// pas de ping-pong. Une cellule rouge ne depend que de voisins noirs et inversement, donc l'ecriture
+// in place est correcte. ~2x convergence/balayage vs Jacobi -> tient mieux le volume.
+layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+layout(std430,binding=0) readonly buffer CT  { int cellType[]; };
+layout(std430,binding=1) readonly buffer DIV { float divg[]; };
+layout(std430,binding=2) buffer PR { float p[]; };
+uniform int nx,ny,nz; uniform float h; uniform int phase;
+uniform float omega;   // S1/2.3a : sur-relaxation (SOR), ~1.7 -> convergence 2-3x vs GS pur
+int cIdx(int i,int j,int k){ return i + nx*(j + ny*k); }
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y), k=int(gl_GlobalInvocationID.z);
+    if(i>=nx||j>=ny||k>=nz) return;
+    if(((i+j+k)&1)!=phase) return;          // autre couleur : intacte ce balayage
+    int c=cIdx(i,j,k);
+    if(cellType[c]!=1){ p[c]=0.0; return; }
+    float sum=0.0; int n=0;
+    int nb[6]; nb[0]=cIdx(i-1,j,k); nb[1]=cIdx(i+1,j,k);
+    nb[2]=cIdx(i,j-1,k); nb[3]=cIdx(i,j+1,k);
+    nb[4]=cIdx(i,j,k-1); nb[5]=cIdx(i,j,k+1);
+    for(int t=0;t<6;t++){
+        int ct=cellType[nb[t]];
+        if(ct==2) continue;        // solide : Neumann
+        if(ct==1) sum+=p[nb[t]];   // fluide (voisin de l'autre couleur, deja a jour)
+        n++;                        // air compte (p=0) ou fluide
+    }
+    float gs=(sum - h*h*divg[c])/float(max(n,1));   // valeur Gauss-Seidel
+    p[c]=p[c]+omega*(gs-p[c]);                       // SOR : p += omega*(gs-p)
+}

@@ -1,0 +1,60 @@
+#version 430
+// Layer 2 : champ d'ECUME advecte + decroissant (un scalaire [0,1] par cellule).
+// Source = deferlement (meme critere bathymetrique que scatter.comp) + rivage (eau mince agitee).
+// L'ecume est transportee par le courant (semi-lagrangien, comme advect.comp : x = i - dt*v) puis
+// decroit dans le temps -> trainees derriere les fronts qui deferlent + bande d'ecume au trait de
+// cote (lavage/ressac), au lieu d'un motif procedural sans memoire.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly  buffer Height   { float h[];      };
+layout(std430, binding=1) readonly  buffer Velocity { vec2  vel[];    };
+layout(std430, binding=2) readonly  buffer Ground   { float ground[]; };
+layout(std430, binding=3) readonly  buffer FoamPrev { float fPrev[];  };
+layout(std430, binding=4) writeonly buffer FoamNew  { float fNew[];   };
+uniform int gridWidth, gridDepth;
+uniform float dt, base, breakDepthRatio;
+uniform float genBreak;   // taux de generation au deferlement (1/s)
+uniform float genShore;   // taux de generation au rivage (1/s)
+uniform float decay;      // taux de disparition (1/s)
+
+int idx(int x,int z){ return z*gridWidth+x; }
+float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+float interpF(float x,float z){
+    int x0=clamp(int(floor(x)),0,gridWidth-1), x1=clamp(x0+1,0,gridWidth-1);
+    int z0=clamp(int(floor(z)),0,gridDepth-1), z1=clamp(z0+1,0,gridDepth-1);
+    float fx=x-float(x0), fz=z-float(z0);
+    float r0=mix(fPrev[z0*gridWidth+x0],fPrev[z0*gridWidth+x1],fx);
+    float r1=mix(fPrev[z1*gridWidth+x0],fPrev[z1*gridWidth+x1],fx);
+    return mix(r0,r1,fz);
+}
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+
+    // 1) advection semi-lagrangienne de l'ecume existante (memes unites que advect.comp)
+    float foam;
+    if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1) foam=fPrev[c];
+    else foam=interpF(float(i)-dt*vel[c].x, float(j)-dt*vel[c].y);
+
+    // 2) decroissance temporelle
+    foam *= max(0.0, 1.0 - decay*dt);
+
+    // 3) sources
+    float wh   = h[c];
+    float fluid= wh+ground[c];
+    float waveH= fluid-base;            // surface au-dessus du repos
+    float stillDepth = base-ground[c];  // profondeur au repos
+    float speed = length(vel[c]);
+    if(i>=1 && i<gridWidth-1 && j>=1 && j<gridDepth-1 && wh>0.02){
+        // deferlement : front qui avance en eau peu profonde (depth-limited)
+        vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
+                          (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
+        bool advancing = dot(gradH, vel[c]) < 0.0;
+        if(waveH>0.0 && advancing && stillDepth < breakDepthRatio*waveH)
+            foam += genBreak*dt;
+        // rivage : eau mince et agitee (lavage/ressac) -> bande d'ecume sur le trait de cote
+        if(stillDepth>0.0 && stillDepth<1.5 && speed>0.5)
+            foam += genShore*dt * clamp(1.0-stillDepth/1.5, 0.0, 1.0);
+    }
+    fNew[c]=clamp(foam,0.0,1.0);
+}

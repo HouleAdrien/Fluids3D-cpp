@@ -1,0 +1,32 @@
+#version 430
+// U5/Phase3 §E : couplage retour du deferlement vers la SWE. Une vague qui deferle perd de
+// l'energie (dans l'ecume/le rouleau) -> on retire une fraction de la hauteur au-dessus du
+// repos sur les cellules qui satisfont le breaker index. Effet : empeche l'accumulation
+// d'energie dans le bassin ferme et calme la sur-raideur au rivage (front mouille/sec).
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0)          buffer Height   { float h[];   };
+layout(std430, binding=1) readonly buffer Velocity { vec2  vel[]; };
+layout(std430, binding=2) readonly buffer Ground   { float ground[]; };
+uniform int gridWidth, gridDepth;
+uniform float base;             // BaseWaterHeight
+uniform float breakDepthRatio;  // meme breaker index que scatter.comp / detectFrontCPU
+uniform float dissip;           // fraction de waveH retiree par pas sur un front deferlant
+
+int idx(int x,int z){ return z*gridWidth+x; }
+float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i<1 || i>=gridWidth-1 || j<1 || j>=gridDepth-1) return;
+    int c=idx(i,j);
+    if(h[c] <= 1e-3) return;
+    vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
+                      (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
+    float waveH = (h[c]+ground[c]) - base;
+    float sd    = base - ground[c];
+    bool advancing = dot(gradH, vel[c]) < 0.0;
+    if(waveH > 0.0 && advancing && sd < breakDepthRatio * waveH){
+        // ponytail: in-place, la course sur la lecture des voisins est toleree (terme d'amortissement).
+        h[c] -= dissip * waveH;
+    }
+}

@@ -1,3 +1,27 @@
+# build artefacts
 Debug/
 Release/
 Profiler/
+build/
+moc/
+obj/
+*.o
+*.user
+Makefile
+
+# GEBCO raw data & generated rasters (large binaries; the .py scripts are tracked)
+Gebco/*.tif
+Gebco/*.jpg
+Gebco/*.jpeg
+Gebco/*.png
+Gebco/*.pdf
+
+# IDE / outils
+.qtcreator/
+.omc/
+.qtc_clangd/
+
+# captures & scripts perso
+.capture*
+.cap_*
+cap_e2.ps1

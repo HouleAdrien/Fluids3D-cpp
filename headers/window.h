@@ -25,7 +25,8 @@ private slots:
     void onSecondDropdownChanged(int index);
     void onCurrentButtonClicked();
     void onSimulationSpeedChanged(int value);
-    void onResolutionChanged(int index);
+    void onResolutionSliderMoved(int value);   // U2: label live (pas de rebuild)
+    void onResolutionReleased();               // U2: rebuild au relachement (cher)
     void onGridSizeChanged(int index);
 
 private:
@@ -38,8 +39,10 @@ private:
     QPushButton *currentButton;
     bool currentEnabled;
     QSlider *simulationSpeedSlider;
-    QComboBox *resolutionDropdown;
+    QSlider *resolutionSlider;      // U2: remplace le combo (debloque par les indices 32 bits)
+    QLabel  *resolutionLabel;
     QComboBox *gridSizeDropdown;
+    int currentResolution() const; // valeur du slider snappee a un multiple de 32
 };
 
 #endif

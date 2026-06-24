@@ -1,0 +1,17 @@
+#version 430
+// Normalise les accumulateurs P2G d'UNE composante de face : vel = sum/poids (le point fixe S
+// s'annule). Sauve aussi orig = vel AVANT toute force/projection -> sert au delta FLIP au G2P.
+// Lance 3x (u,v,w) avec les buffers de la composante voulue lies aux memes bindings.
+// ponytail: un seul shader parametre par les bindings plutot que 3 quasi-copies.
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer SX { int sumX[]; };
+layout(std430,binding=1) readonly buffer WX { int wX[];   };
+layout(std430,binding=2) buffer VX { float velX[];  };
+layout(std430,binding=3) buffer OX { float origX[]; };
+uniform int faceCount;
+void main(){
+    uint f=gl_GlobalInvocationID.x; if(f>=uint(faceCount)) return;
+    int w=wX[f];
+    float v = w>0 ? float(sumX[f])/float(w) : 0.0;
+    velX[f]=v; origX[f]=v;
+}
