@@ -15,6 +15,7 @@
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLContext>
 #include <QDebug>
+#include <functional>
 
 struct VertexData {
     QVector3D position; // Position of the vertex
@@ -134,6 +135,9 @@ private:
     void uploadFieldsToGPU();
     void readFieldsFromGPU();
     void shallowWaterStepGPU(float dt);   // 3 SWE passes on GPU (no CPU copy)
+    // Bind a compute program, set gridWidth/gridDepth, run setup (pass-specific uniforms +
+    // SSBO binds), dispatch over the grid, barrier, release. Collapses the per-pass boilerplate.
+    void dispatchPass(QOpenGLShaderProgram* prog, const std::function<void()>& setup);
 
     // --- Zero-copy: the compute shader writes directly into the drawn VBO. ---
     QOpenGLShaderProgram* m_normalProg  = nullptr;

@@ -304,110 +304,97 @@ void SWEFluid::readFieldsFromGPU() {
     }
 }
 
+void SWEFluid::dispatchPass(QOpenGLShaderProgram* prog, const std::function<void()>& setup) {
+    QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
+    const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
+    prog->bind();
+    prog->setUniformValue("gridWidth", gridWidth);
+    prog->setUniformValue("gridDepth", gridDepth);
+    setup();   // pass-specific uniforms + SSBO bindings
+    ef->glDispatchCompute(gx, gy, 1);
+    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    prog->release();
+}
+
 void SWEFluid::shallowWaterStepGPU(float dt) {
     if (!m_gpuReady) initCompute();
     m_lastDt = dt;   // detection threshold tH = pH*g*dt/dx used in scatter.comp
     QOpenGLExtraFunctions* ef = QOpenGLContext::currentContext()->extraFunctions();
-    const int gx = (gridWidth+15)/16, gy = (gridDepth+15)/16;
     // Zero-copy: the field stays on the GPU between steps. Upload only when the CPU
     // has modified it (wave, current, init); never readback here.
     if (m_fieldDirty) { uploadFieldsToGPU(); m_fieldDirty = false; }
     const int dst = 1 - m_src;
     // 1) ADVECT forward (semi-Lagrangian): src -> tmp (phi^)
-    m_advectProg->bind();
-    m_advectProg->setUniformValue("gridWidth", gridWidth);
-    m_advectProg->setUniformValue("gridDepth", gridDepth);
-    m_advectProg->setUniformValue("dt", dt);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_hTmp);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vTmp);
-    ef->glDispatchCompute(gx, gy, 1);
-    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    dispatchPass(m_advectProg, [&]{
+        m_advectProg->setUniformValue("dt", dt);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_hTmp);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vTmp);
+    });
     // 1b) MACCORMACK: (src, phi^) -> dst, corrects and limits diffusion (GPU-only).
-    m_macProg->bind();
-    m_macProg->setUniformValue("gridWidth", gridWidth);
-    m_macProg->setUniformValue("gridDepth", gridDepth);
-    m_macProg->setUniformValue("dt", dt);
-    m_macProg->setUniformValue("macStrength", m_macStrength);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_hTmp);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vTmp);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_hBuf[dst]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_vBuf[dst]);
-    ef->glDispatchCompute(gx, gy, 1);
-    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    dispatchPass(m_macProg, [&]{
+        m_macProg->setUniformValue("dt", dt);
+        m_macProg->setUniformValue("macStrength", m_macStrength);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_hTmp);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_vTmp);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_hBuf[dst]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_vBuf[dst]);
+    });
     m_src = dst;
     // 2) UPDATE_HEIGHT (in-place)
-    m_heightProg->bind();
-    m_heightProg->setUniformValue("gridWidth", gridWidth);
-    m_heightProg->setUniformValue("gridDepth", gridDepth);
-    m_heightProg->setUniformValue("dt", dt);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glDispatchCompute(gx, gy, 1);
-    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    dispatchPass(m_heightProg, [&]{
+        m_heightProg->setUniformValue("dt", dt);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+    });
     // 3) UPDATE_VELOCITIES (in-place)
-    m_velProg->bind();
-    m_velProg->setUniformValue("gridWidth", gridWidth);
-    m_velProg->setUniformValue("gridDepth", gridDepth);
-    m_velProg->setUniformValue("gravity", gravity);
-    m_velProg->setUniformValue("dt", dt);
-    m_velProg->setUniformValue("velClamp", m_velClamp);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);  // free surface = h + ground
-    ef->glDispatchCompute(gx, gy, 1);
-    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    m_velProg->release();
+    dispatchPass(m_velProg, [&]{
+        m_velProg->setUniformValue("gravity", gravity);
+        m_velProg->setUniformValue("dt", dt);
+        m_velProg->setUniformValue("velClamp", m_velClamp);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);  // free surface = h + ground
+    });
 
     // 3b) BREAKING DISSIPATION: removes energy where breaking occurs ->
     // prevents accumulation in the closed basin, reduces over-steepening at the shore.
-    m_dissipProg->bind();
-    m_dissipProg->setUniformValue("gridWidth", gridWidth);
-    m_dissipProg->setUniformValue("gridDepth", gridDepth);
-    m_dissipProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
-    m_dissipProg->setUniformValue("breakDepthRatio", m_breakDepthRatio);
-    m_dissipProg->setUniformValue("dissip", m_breakDissip);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-    ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
-    ef->glDispatchCompute(gx, gy, 1);
-    ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    m_dissipProg->release();
+    dispatchPass(m_dissipProg, [&]{
+        m_dissipProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
+        m_dissipProg->setUniformValue("breakDepthRatio", m_breakDepthRatio);
+        m_dissipProg->setUniformValue("dissip", m_breakDissip);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
+    });
 
     // 4) GPU WAVEMAKER: imposes sinusoidal surface on the ocean-border inlet band, in-place.
     // Fully on GPU -> no CPU readback/re-upload per sub-step.
     if (currentEnabled) {
         m_wavePhase += m_wavePhaseSpeed * dt;   // temporal: m_wavePhaseSpeed = omega (rad/s), decoupled from sub-step count
         const float eta = m_waveAmplitude * std::sin(m_wavePhase);
-        m_waveProg->bind();
-        m_waveProg->setUniformValue("gridWidth", gridWidth);
-        m_waveProg->setUniformValue("gridDepth", gridDepth);
-        m_waveProg->setUniformValue("border", static_cast<int>(currentBorder));
-        m_waveProg->setUniformValue("inletDepth", m_waveInletDepth);
-        m_waveProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
-        m_waveProg->setUniformValue("eta", eta);
-        m_waveProg->setUniformValue("gravity", gravity);
         // Along-crest modulation: non-uniform wave front -> localized breaking (see wavemaker.comp).
         const float crestK = m_crestLambda > 0.f ? 6.2831853f / m_crestLambda : 0.f;
-        m_waveProg->setUniformValue("crestK", crestK);
-        m_waveProg->setUniformValue("crestDrift", m_wavePhase * m_crestDriftSpd);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
-        ef->glDispatchCompute(gx, gy, 1);
-        ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        m_waveProg->release();
+        dispatchPass(m_waveProg, [&]{
+            m_waveProg->setUniformValue("border", static_cast<int>(currentBorder));
+            m_waveProg->setUniformValue("inletDepth", m_waveInletDepth);
+            m_waveProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
+            m_waveProg->setUniformValue("eta", eta);
+            m_waveProg->setUniformValue("gravity", gravity);
+            m_waveProg->setUniformValue("crestK", crestK);
+            m_waveProg->setUniformValue("crestDrift", m_wavePhase * m_crestDriftSpd);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
+        });
     }
 
     // 4b) SPONGE LAYER: relaxes h/v toward rest near non-generating borders -> incident energy
     // exits instead of accumulating as sloshing (otherwise the sea level drops and exposes the beach).
-    {
-        m_spongeProg->bind();
-        m_spongeProg->setUniformValue("gridWidth", gridWidth);
-        m_spongeProg->setUniformValue("gridDepth", gridDepth);
+    dispatchPass(m_spongeProg, [&]{
         m_spongeProg->setUniformValue("waveBorder", static_cast<int>(currentBorder));
         m_spongeProg->setUniformValue("band", m_spongeBand);
         m_spongeProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
@@ -416,31 +403,24 @@ void SWEFluid::shallowWaterStepGPU(float dt) {
         ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
         ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
         ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
-        ef->glDispatchCompute(gx, gy, 1);
-        ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        m_spongeProg->release();
-    }
+    });
 
     // 5) FOAM: advection + sources (breaking/shore) + decay. Ping-pong.
     {
         const int fdst = 1 - m_foamSrc;
-        m_foamProg->bind();
-        m_foamProg->setUniformValue("gridWidth", gridWidth);
-        m_foamProg->setUniformValue("gridDepth", gridDepth);
-        m_foamProg->setUniformValue("dt", dt);
-        m_foamProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
-        m_foamProg->setUniformValue("breakDepthRatio", m_breakDepthRatio);
-        m_foamProg->setUniformValue("genBreak", m_foamGenBreak);
-        m_foamProg->setUniformValue("genShore", m_foamGenShore);
-        m_foamProg->setUniformValue("decay", m_foamDecay);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_foamBuf[m_foamSrc]);
-        ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_foamBuf[fdst]);
-        ef->glDispatchCompute(gx, gy, 1);
-        ef->glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        m_foamProg->release();
+        dispatchPass(m_foamProg, [&]{
+            m_foamProg->setUniformValue("dt", dt);
+            m_foamProg->setUniformValue("base", static_cast<float>(BaseWaterHeight));
+            m_foamProg->setUniformValue("breakDepthRatio", m_breakDepthRatio);
+            m_foamProg->setUniformValue("genBreak", m_foamGenBreak);
+            m_foamProg->setUniformValue("genShore", m_foamGenShore);
+            m_foamProg->setUniformValue("decay", m_foamDecay);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_hBuf[m_src]);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vBuf[m_src]);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_groundBuf);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_foamBuf[m_foamSrc]);
+            ef->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_foamBuf[fdst]);
+        });
         m_foamSrc = fdst;
     }
     // No readback: data stays on the GPU (zero-copy).
