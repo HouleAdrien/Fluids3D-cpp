@@ -7,26 +7,55 @@ layout(local_size_x=16, local_size_y=16) in;
 layout(std430, binding=0)          buffer Height   { float h[];   };
 layout(std430, binding=1) readonly buffer Velocity { vec2  vel[]; };
 layout(std430, binding=2) readonly buffer Ground   { float ground[]; };
+layout(std430, binding=3) readonly buffer Break    { float brk[];  }; // Phase 1/2 : flag Kennedy persistant
 uniform int gridWidth, gridDepth;
 uniform float base;             // BaseWaterHeight
-uniform float breakDepthRatio;  // meme breaker index que scatter.comp / detectFrontCPU
-uniform float dissip;           // fraction de waveH retiree par pas sur un front deferlant
+uniform float breakDepthRatio;  // seuil gamma=H/d (meme critere que scatter.comp / detectFrontCPU)
+uniform float breakFroude;      // seuil Froude (critere partage Phase A)
+uniform float dissip;           // bleed de base de waveH par pas sur un front deferlant
+uniform float collapse;         // Phase C : gain d'effondrement quand le depassement >> 1 (plongeon)
+uniform int   waveBorder;       // bord du batteur -> exclu
+uniform int   inletDepth;       // epaisseur de la bande du batteur
 
 int idx(int x,int z){ return z*gridWidth+x; }
 float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+
+// === CRITERE DE DEFERLEMENT PARTAGE (garder IDENTIQUE dans scatter/foam/break_dissipate + detectFrontCPU) ===
+// Froude cinematique OU gamma=H/d (McCowan), sur la profondeur INSTANTANEE d=h. Retourne le
+// depassement max(froude/fr, gamma/ga) sur la face avant qui avance (gradH.u<0), 0 sinon. >1 => deferle.
+float breakOvershoot(float d, float waveH, vec2 u, vec2 gradH, float frThresh, float gaThresh){
+    if(waveH <= 0.0) return 0.0;
+    if(d < 0.6) return 0.0;            // film de ressac trop mince -> pas un brisant (evite de manger le rivage)
+    if(dot(gradH, u) >= 0.0) return 0.0;
+    float dd = max(d, 0.6);           // plancher -> froude n'explose pas en eau peu profonde
+    float froude = length(u) / sqrt(9.81*dd);
+    float gamma  = waveH / dd;
+    return max(froude/max(frThresh,1e-3), gamma/max(gaThresh,1e-3));
+}
 
 void main(){
     int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
     if(i<1 || i>=gridWidth-1 || j<1 || j>=gridDepth-1) return;
     int c=idx(i,j);
     if(h[c] <= 1e-3) return;
+    // Phase B : pas de dissipation dans la bande du batteur (surface imposee).
+    bool inInlet = (waveBorder==3 && j<inletDepth) || (waveBorder==0 && j>=gridDepth-inletDepth)
+                || (waveBorder==2 && i<inletDepth) || (waveBorder==1 && i>=gridWidth-inletDepth);
+    if(inInlet) return;
     vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
                       (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
     float waveH = (h[c]+ground[c]) - base;
-    float sd    = base - ground[c];
-    bool advancing = dot(gradH, vel[c]) < 0.0;
-    if(waveH > 0.0 && advancing && sd < breakDepthRatio * waveH){
+    float ov = breakOvershoot(h[c], waveH, vel[c], gradH, breakFroude, breakDepthRatio);
+    // Phase 2 : dissipation de type viscosite-tourbillonnaire pilotee par le FLAG Kennedy persistant
+    // (le critere instantane gamma/Froude ne franchit que rarement 1 -> ne declenchait presque jamais).
+    // Tant que la cellule est marquee deferlante : saignement doux de base (dissip) ; quand le
+    // depassement instantane est fort (plongeon, ov>1), effondrement plus marque (collapse). La crete
+    // perd de l'energie -> elle s'ecroule et se reforme en houle plus petite derriere le mascaret.
+    if(brk[c] > 0.5){
+        float frac = dissip * (1.0 + collapse * max(0.0, ov - 1.0));
+        frac = min(frac, 0.15);   // cap: a firm collapse on a plunge, but bounded so the basin can't drain
         // ponytail: in-place, la course sur la lecture des voisins est toleree (terme d'amortissement).
-        h[c] -= dissip * waveH;
+        float take = min(frac * waveH, h[c] - 0.05);   // positivity-preserving
+        if(take > 0.0) h[c] -= take;
     }
 }

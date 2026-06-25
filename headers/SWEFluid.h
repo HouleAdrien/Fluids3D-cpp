@@ -37,19 +37,14 @@ enum class Border {
     North
 };
 
-// Breaking representation mode, switchable at runtime from the UI.
-//   ParametricTube : hybrid tube (keeps SWE, parametric wave sheet) — Mode A.
-//   TallCellFlip   : volumetric tall-cell + FLIP — Mode B (stub no-op for now).
-enum class BreakMode { ParametricTube, TallCellFlip };
-
 
 class SWEFluid : protected QOpenGLFunctions {
 public:
-    SWEFluid(GridGeometry* _grid,int _BaseWaterHeight, const TuningConfig& cfg);
+    SWEFluid(GridGeometry* _grid,float _BaseWaterHeight, const TuningConfig& cfg);
     ~SWEFluid();
 
     int gridWidth, gridDepth;
-    int BaseWaterHeight;
+    float BaseWaterHeight;   // rest sea level in heightmap units; Phase E: the real GEBCO 0 m datum for Beach
     void initGridGeometry();
     void drawGridGeometry(QOpenGLShaderProgram* program);
     void ShallowWaterStep( float dt);
@@ -63,6 +58,7 @@ public:
     void SetCurrentEnabled(bool enabled);
     void SetCurrentBorder(Border border);
     QString fieldStats();   // debug: surface min/max + max velocity (from globalGridInfos)
+    int     breakingCellCount();  // debug: # cells currently flagged breaking (reads m_breakBuf)
 
     // --- Breaking roller (generated from detected wave fronts) ---
     void updateBreakingWaves(float dt);              // CPU, once per frame: detect + build the roller
@@ -71,10 +67,9 @@ public:
     bool hasSpray() const { return m_sprayVertCount > 0; }
     int  sprayCount() const { return m_sprayVertCount; }
     void setBreakingEnabled(bool e) { m_breakingEnabled = e; }
-    void setBreakMode(BreakMode m)  { m_breakMode = m; }
-    BreakMode breakMode() const     { return m_breakMode; }
-    bool hasRoller() const { return m_rollerVertCount > 0; }
-    QVector3D rollerCentroid() const { return m_rollerCentroid; }  // centroid of roller vertices (for capture framing)
+    bool hasRoller() const { return m_breakingPts > 0; }           // breaking present (from crest lines, not the curtain)
+    QVector3D rollerCentroid() const { return m_rollerCentroid; }  // centroid of the breaking crest (for capture framing)
+    QVector3D breakCentroid();   // capture framing fallback: foam-field centroid (flag-break has no crest lines)
 
     // --- Live tuning (exposes env-var knobs to the UI; applied at runtime without rebuild) ---
     void setWaveAmplitude(float v)  { m_waveAmplitude  = v; }
@@ -107,16 +102,21 @@ private:
 
     // --- SWE computed on GPU (compute shaders, zero-copy). ---
     bool m_gpuReady = false;
-    QOpenGLShaderProgram* m_advectProg = nullptr;
-    QOpenGLShaderProgram* m_heightProg = nullptr;
-    QOpenGLShaderProgram* m_velProg    = nullptr;
+    // FV solver (Kurganov-Petrova central-upwind, well-balanced): 2 passes replace the old
+    // advect/maccormack/update_height/update_velocities chain.
+    QOpenGLShaderProgram* m_fvReconProg  = nullptr;  // piecewise-linear minmod reconstruction
+    QOpenGLShaderProgram* m_fvUpdateProg = nullptr;  // central-upwind flux + well-balanced update
     GLuint m_hBuf[2] = {0,0};       // height, ping-pong
     GLuint m_vBuf[2] = {0,0};       // velocity, ping-pong
-    GLuint m_hTmp = 0;              // intermediate phi^ (forward) for MacCormack
-    GLuint m_vTmp = 0;
-    QOpenGLShaderProgram* m_macProg = nullptr;  // MacCormack pass 2 (GPU-only)
+    GLuint m_slopeBuf = 0;          // reconstruction slopes (6 floats/cell: wx,hux,hvx,wy,huy,hvy)
     QOpenGLShaderProgram* m_waveProg = nullptr; // GPU wavemaker (wavemaker.comp)
     QOpenGLShaderProgram* m_dissipProg = nullptr; // breaking dissipation
+    // Phase 1: Kennedy eta_t breaking flag with hysteresis (persistent -> no flicker).
+    QOpenGLShaderProgram* m_breakFlagProg = nullptr;
+    GLuint m_breakBuf    = 0;        // persistent breaking flag [0/1] per cell
+    GLuint m_prevSurfBuf = 0;        // previous free surface per cell (for eta_t)
+    float  m_breakEta1   = 0.65f;    // onset coefficient (c1)
+    float  m_breakEta2   = 0.15f;    // cessation coefficient (c2)
     // Advected foam field (foam.comp). Ping-pong + 3 calibrated rates.
     QOpenGLShaderProgram* m_foamProg = nullptr;
     GLuint m_foamBuf[2] = {0,0};
@@ -125,9 +125,9 @@ private:
     QOpenGLShaderProgram* m_spongeProg = nullptr;
     int    m_spongeBand     = 20;    // sponge band thickness (cells)
     float  m_spongeStrength = 3.0f;  // relaxation rate toward rest (1/s)
-    float  m_foamGenBreak = 4.0f;  // foam generation at breaking (1/s)
-    float  m_foamGenShore = 2.5f;  // foam generation at the shore (1/s)
-    float  m_foamDecay    = 0.7f;  // foam decay (1/s) -> lifetime ~1.4 s
+    float  m_foamGenBreak = 11.0f; // foam generation at breaking (1/s)  — Phase 2: lots more whitewater
+    float  m_foamGenShore = 7.0f;  // foam generation at the shore (1/s) — Phase 2: strong swash band
+    float  m_foamDecay    = 0.35f; // foam decay (1/s) -> lifetime ~2.8 s — longer trails behind the break
     int    m_src = 0;
     std::vector<float> m_hCPU;
     std::vector<float> m_vCPU;      // (x,z) -> 2 floats / cell
@@ -151,6 +151,10 @@ private:
 public:
     void updateDrawBufferGPU();    // normals + scatter into the VBO (once per frame)
     void syncFieldFromGPU();       // readback to globalGridInfos (for CPU consumers)
+    // Debug: dump the whole field (ground/fluid/vx/vz) as raw float32 for offline cross-section
+    // analysis (apply the vshader morph in Python and watch real waves break in profile).
+    // Header: int32 gw, int32 gd, float base; then 4 planes of gw*gd float32.
+    void dumpField(const QString& path);
 private:
 
     // Wavemaker: the "current" generates regular waves from the ocean border.
@@ -164,28 +168,35 @@ private:
     float m_crestLambda   = 45.0f;     // wavelength along the crest (cells; 0 = uniform front)
                                        // -> short-crested sea: only the antinodes break (localized rollers)
     float m_crestDriftSpd = 0.20f;     // envelope drift speed along the crest (x m_wavePhase)
+    float m_bedFriction   = 0.02f;     // quadratic bed drag Cf (update_velocities); drains stacked shore velocity
     float m_velClamp      = 2.0f;      // |u| <= velClamp*sqrt(g*h). After the *dt fix, |u| is
                                        // PHYSICAL (~celerity) -> tight CFL clamp ~2 (previously 40 = unbounded speed).
     float m_macStrength   = 0.3f;      // MacCormack blend weight (0=smooth semi-Lagrangian, 1=full/anti-diffusive)
                                        // 0.3 = smooth surface (few sub-waves) while still breaking.
     // Bathymetric breaker index (depth-limited breaking), see scatter.comp and detectFrontCPU.
     // Breaks when still-water depth < ratio * waveH.
-    // McCowan: H/d ~ 0.78 (H = trough-to-crest height). Here waveH = crest above rest ~ H/2,
-    // so 2*waveH/stillDepth > 0.78  <=>  stillDepth < 2.56*waveH. Hence ratio ~2.5.
-    float m_breakDepthRatio= 3.5f;     // breaker index ratio (physically ~2.56; increase -> wider surf zone, earlier breaking)
-    float m_breakDissip    = 0.02f;    // fraction of waveH dissipated per step on a breaking front
+    // Phase A: shared breaker criterion = Froude || gamma on INSTANTANEOUS depth d=h (see scatter.comp
+    // breakOvershoot). m_breakDepthRatio is now the gamma=H/d threshold (McCowan ~0.78), NOT a ratio.
+    float m_breakDepthRatio= 0.78f;    // gamma=H/d threshold (lower -> earlier/wider breaking)
+    float m_breakFroude    = 0.85f;    // kinematic Froude |u|/sqrt(g*d) threshold
+    float m_breakCollapse  = 6.0f;     // Phase C: collapse gain in break_dissipate when overshoot>>1 (cap 0.15/step)
+    float m_breakDissip    = 0.02f;    // base bleed fraction of waveH per step on a breaking front
     float m_lastDt         = 0.016f;   // last step dt
+    float m_dx             = 1.0f;     // cell spacing in metres (grid->metresPerCell); SWE gradients/advection
+                                       // scale by dx so the physics is identical to 1 cell=1 m at dx=1.
 
     // --- Breaking roller after Thurey et al. 2007 (STATEFUL system) ---
     // The rendered mesh is a triangle soup (pos/normal/uv interleaved).
     struct RollerVertex { float px,py,pz; float nx,ny,nz; float u,v; }; // 8 floats, interleaved
     bool  m_breakingEnabled = true;
-    BreakMode m_breakMode   = BreakMode::ParametricTube;
     std::vector<RollerVertex> m_rollerVerts;   // non-indexed triangles (whitewater)
     QOpenGLBuffer m_rollerBuf;                  // dynamic VBO for the roller
     bool  m_rollerBufReady = false;
     int   m_rollerVertCount = 0;
-    QVector3D m_rollerCentroid;                // centroid of roller vertices (for capture framing)
+    int   m_breakingPts     = 0;               // # detected crest points -> drives hasRoller() in foam-only mode
+    bool  m_rollerFoamOnly  = true;            // true: roller = spray/foam ONLY, no curtain sheet. The breaking
+                                               // SHAPE comes from morphing the SWE surface (vshader), not a 2nd mesh.
+    QVector3D m_rollerCentroid;                // centroid of the breaking crest (for capture framing)
     int   m_rollerCap       = 4000;            // performance guard (front cells); logged if exceeded
     bool  detectFrontCPU(int i, int j) const;  // same criterion as scatter.comp, on the CPU side
     int   m_waveInletDepth = 3;        // thickness of the wavemaker inlet band (cells)

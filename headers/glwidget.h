@@ -8,7 +8,6 @@
 #include <QMatrix4x4>
 #include <QTimer>
 #include "SWEFluid.h"
-#include "TallCellFlip.h"
 #include "GridGeometry.h"
 #include "sphere.h"
 #include "camera.h"
@@ -50,7 +49,6 @@ public:
     void SetSheetLead(float v)     { m_tuning.sheetLead=v;   if(swefluid) swefluid->setSheetLead(v); }
     void SetSheetLaunch(float v)   { m_tuning.sheetLaunch=v; if(swefluid) swefluid->setSheetLaunch(v); }
     void SetSheetLife(float v)     { m_tuning.sheetLife=v;   if(swefluid) swefluid->setSheetLife(v); }
-    void SetBreakMode(int m)       { m_tuning.breakMode=m;   if(swefluid) swefluid->setBreakMode(static_cast<BreakMode>(m)); }
 
 public slots:
     void cleanup();
@@ -116,8 +114,6 @@ private:
 
     TuningConfig m_cfg = TuningConfig::fromEnv();   // all FLUIDS_* knobs, loaded once
     SWEFluid* swefluid = nullptr;
-    TallCellFlip* m_flip = nullptr;   // Mode B: tall-cell+FLIP volumetric solver
-    bool m_flipSolo = true;           // Mode B: hide planar water (FLUIDS_FLIP_KEEPOCEAN=1 shows both)
     WaterFrameBuffers* waterFrameBuffers = nullptr;
 
 
@@ -158,13 +154,12 @@ private:
     // so we run several per visible frame to get a sensible total simulated time per real second.
     // Tune up if wave motion feels slow; tune down if the surface explodes.
     // (Sphere physics no longer uses this — it gets one step with real dt per paint.)
-    int m_swSubSteps = 3;   // since the physics fix: dt ~ real CFL scale (0.01), 3 sub-steps per frame is sufficient
+    int m_swSubSteps = 6;   // FV (Kurganov-Petrova) rewrite: 6 sub-steps for deep-water CFL headroom (was 3)
 
     // UI tuning for waves/roller (defaults mirror SWEFluid). Re-applied after RebuildMesh.
     struct SweTuning {
-        float amplitude = 5.0f, frequency = 0.8f, crestLambda = 45.0f, breakRatio = 3.5f;
+        float amplitude = 5.0f, frequency = 0.6f, crestLambda = 45.0f, breakRatio = 0.78f; // breakRatio = gamma=H/d threshold (Phase A)
         float sheetLead = 1.5f, sheetLaunch = 0.25f, sheetLife = 1.20f;
-        int   breakMode = 0;   // 0 = parametric tube (Mode A), 1 = volumetric (Mode B)
     } m_tuning;
     void applyTuning();   // push m_tuning into swefluid (after a RebuildMesh)
     void readTuning();    // seed m_tuning from swefluid (captures defaults/env vars on first init)
@@ -178,7 +173,7 @@ private:
     int currentResolutionWidth = 300;
     int currentResolutionDepth = 300;
     int currentGridSize = 200;
-    TerrainType currentTerrainType = TerrainType::Beach;
+    TerrainType currentTerrainType = TerrainType::BeachSynthetic;
 
     // Time steps.
     // - Fluid: small dt is needed for SWE stability (CFL). Compensated by sub-stepping in updateSimulation().

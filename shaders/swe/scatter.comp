@@ -14,15 +14,50 @@ layout(std430, binding=3) readonly buffer Normal   { vec4  nrm[]; };
 layout(std430, binding=4) readonly buffer Map      { int   cellToVertex[]; };
 layout(std430, binding=5)          buffer VBO      { float vd[]; };
 layout(std430, binding=6) readonly buffer Foam     { float foam[]; }; // Layer 2 : ecume advectee [0,1]
+layout(std430, binding=7) readonly buffer Break    { float brk[];  }; // Phase 1 : flag deferlement Kennedy (hysteresis)
 uniform int gridWidth, gridDepth;
-// U5/Phase3 : detection de deferlement (breaker index bathymetrique).
+uniform float dx;               // cell spacing (m): pente de la normale = dh / dx (identique a dx=1)
+// Phase A : critere de deferlement physique partage (voir breakOvershoot ci-dessous).
 uniform float base;             // BaseWaterHeight (niveau au repos)
-uniform float breakDepthRatio;  // breaker index : deferle si profondeur au repos < ratio * waveH
+uniform float breakDepthRatio;  // seuil gamma = H/d (McCowan ~0.78) : deferle si H/d depasse ce seuil
+uniform float breakFroude;      // seuil Froude |u|/sqrt(g*d) (~0.85) : deferle si la crete depasse la celerite
 uniform int   waveBorder;       // bord du batteur (0=S,1=E,2=W,3=N) -> exclu (surface imposee)
 uniform int   inletDepth;       // epaisseur de la bande du batteur
 
 int idx(int x,int z){ return z*gridWidth+x; }
 float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+
+// --- Lissage RENDU SEULEMENT du surface libre (le champ simu reste intact -> pas de diffusion qui
+// s'accumule). Le front qui deferle est dispersif (MacCormack) -> rides a l'echelle de la maille =
+// les "pics en dents de scie" sur la crete. Un flou binomial 3x3 les enleve sans toucher aux vagues.
+float fluidC(int x,int z){ x=clamp(x,0,gridWidth-1); z=clamp(z,0,gridDepth-1); int c=idx(x,z); return h[c]+ground[c]; }
+float smoothFluid(int x,int z){
+    return (4.0*fluidC(x,z)
+          + 2.0*(fluidC(x-1,z)+fluidC(x+1,z)+fluidC(x,z-1)+fluidC(x,z+1))
+          +     (fluidC(x-1,z-1)+fluidC(x+1,z-1)+fluidC(x-1,z+1)+fluidC(x+1,z+1))) / 16.0;
+}
+vec2 velC(int x,int z){ x=clamp(x,0,gridWidth-1); z=clamp(z,0,gridDepth-1); return vel[idx(x,z)]; }
+vec2 smoothVel(int x,int z){
+    return (4.0*velC(x,z)
+          + 2.0*(velC(x-1,z)+velC(x+1,z)+velC(x,z-1)+velC(x,z+1))
+          +     (velC(x-1,z-1)+velC(x+1,z-1)+velC(x-1,z+1)+velC(x+1,z+1))) / 16.0;
+}
+
+// === CRITERE DE DEFERLEMENT PARTAGE (garder IDENTIQUE dans scatter/foam/break_dissipate + SWEFluid::detectFrontCPU) ===
+// Onset reel d'un brisant cotier : Froude cinematique (la crete depasse la celerite sqrt(g*d)) OU
+// indice limite de profondeur gamma=H/d (McCowan). Les deux sur la profondeur INSTANTANEE d=h
+// (colonne d'eau) -> le deferlement se cale sur la profondeur de shoaling locale = la zone de surf
+// pres du rivage. Retourne le "depassement" max(froude/fr, gamma/ga) sur la FACE AVANT qui avance
+// (gradH.u<0), 0 sinon. >1 => deferle ; >>1 => plongeon fort (pilote l'effondrement, Phase C).
+float breakOvershoot(float d, float waveH, vec2 u, vec2 gradH, float frThresh, float gaThresh){
+    if(waveH <= 0.0) return 0.0;
+    if(d < 0.6) return 0.0;            // film de ressac trop mince -> pas un brisant (evite de manger le rivage)
+    if(dot(gradH, u) >= 0.0) return 0.0;
+    float dd = max(d, 0.6);           // plancher -> froude n'explose pas en eau peu profonde
+    float froude = length(u) / sqrt(9.81*dd);
+    float gamma  = waveH / dd;
+    return max(froude/max(frThresh,1e-3), gamma/max(gaThresh,1e-3));
+}
 
 void main(){
     int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
@@ -35,11 +70,7 @@ void main(){
     float fluid=wh+ground[c];
     if(fluid < ground[c]){ wh=0.0; fluid=ground[c]+0.1; }  // l'eau ne traverse pas le fond
 
-    // --- Detection de deferlement : breaker index bathymetrique (depth-limited) ---
-    // Critere PHYSIQUE (type McCowan H/d ~ 0.78) : une vague deferle quand la profondeur au
-    // repos devient petite devant la hauteur de vague -> stillDepth < ratio * waveH. On exige
-    // en plus que le front AVANCE (gradH . u < 0) pour ne garder que la face avant. Pas de
-    // seuil de hauteur arbitraire : c'est la bathymetrie qui decide.
+    // --- Detection de deferlement : critere physique partage (Froude || gamma sur d=h) ---
     float fr = 0.0;
     // Exclut la bande du batteur (surface imposee, pas un vrai deferlement).
     bool inInlet = (waveBorder==3 && j<inletDepth) || (waveBorder==0 && j>=gridDepth-inletDepth)
@@ -47,17 +78,27 @@ void main(){
     if(!inInlet && i>=1 && i<gridWidth-1 && j>=1 && j<gridDepth-1){
         vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
                           (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
-        float waveH      = fluid - base;        // surface au-dessus du repos (~ amplitude)
-        float stillDepth = base - ground[c];    // profondeur au repos
-        bool advancing   = dot(gradH, vel[c]) < 0.0;
-        if(waveH > 0.0 && advancing && stillDepth < breakDepthRatio * waveH) fr = 1.0;
+        float waveH = fluid - base;             // surface au-dessus du repos (~ amplitude)
+        if(breakOvershoot(wh, waveH, vel[c], gradH, breakFroude, breakDepthRatio) > 1.0) fr = 1.0;
     }
+    // Phase 1 : le flag Kennedy (eta_t hysteresis) est le declencheur PRIMAIRE (persistant, pas de
+    // flicker) ; le critere gamma/Froude instantane ci-dessus reste secondaire.
+    if(brk[c] > 0.5) fr = 1.0;
 
-    vd[b+1]=fluid;                                   // position.y
-    vd[b+3]=nrm[c].x; vd[b+4]=nrm[c].y; vd[b+5]=nrm[c].z;  // normal
-    vd[b+8]=wh;                                      // waterHeight
-    vd[b+9]=vel[c].x; vd[b+10]=vel[c].y;             // velocity
-    vd[b+12]=fluid;                                  // fluidHeight
+    // Surface lissee (rendu) -> mesh + normale + morph tous coherents et SANS pics de maille.
+    float fluidS = smoothFluid(i,j);
+    if(fluidS < ground[c]) fluidS = ground[c] + 0.1;
+    float whS = max(fluidS - ground[c], 0.0);            // colonne lissee (morph + couleur profondeur)
+    // Normale depuis la surface LISSEE (sinon shading en pics sur une geometrie lissee).
+    float hl=smoothFluid(i-1,j), hr=smoothFluid(i+1,j), hd=smoothFluid(i,j-1), hu=smoothFluid(i,j+1);
+    vec3 nrmS = normalize(vec3(hl-hr, 2.0*dx, hd-hu));
+    vec2 velS = smoothVel(i,j);                          // direction de morph lissee -> pas d'eclatement
+
+    vd[b+1]=fluidS;                                  // position.y (surface lissee)
+    vd[b+3]=nrmS.x; vd[b+4]=nrmS.y; vd[b+5]=nrmS.z;  // normal (de la surface lissee)
+    vd[b+8]=whS;                                     // waterHeight (lissee)
+    vd[b+9]=velS.x; vd[b+10]=velS.y;                 // velocity (lissee, pour la direction du morph)
+    vd[b+12]=fluidS;                                 // fluidHeight
     // Layer 2 : le slot isWaveFront porte desormais l'ECUME continue [0,1] (advectee + decroissante),
     // avec un plancher au front qui deferle (fr) pour un whitewater immediat des la detection.
     vd[b+15]=max(foam[c], fr*0.7);                   // ecume (ex-isWaveFront binaire)

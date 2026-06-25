@@ -1,0 +1,34 @@
+#version 430
+// Kennedy et al. (2000) kinematic breaking onset/cessation with HYSTERESIS, driven by the
+// surface-rise rate eta_t = d(h+ground)/dt (the continuity tendency). A cell STARTS breaking when
+// eta_t > c1*sqrt(g*d) and KEEPS breaking until eta_t < c2*sqrt(g*d) (c1>c2). The two thresholds
+// make the breaking flag PERSIST across the bore instead of flickering on/off cell-by-cell -- the
+// surf-zone standard (FUNWAVE). Cell-local (no neighbour reads) -> safe to update in place.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly buffer Height    { float h[];        };
+layout(std430, binding=1) readonly buffer Ground    { float ground[];   };
+layout(std430, binding=2)          buffer PrevSurf  { float prevSurf[];  };
+layout(std430, binding=3)          buffer BreakFlag { float brk[];       };
+uniform int gridWidth, gridDepth;
+uniform float dt, g;          // g = |gravity| (positive)
+uniform float c1, c2;         // onset / cessation coefficients (Kennedy 0.65 / 0.15)
+uniform int waveBorder, inletDepth;
+int idx(int x,int z){ return z*gridWidth+x; }
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    float surf = h[c]+ground[c];
+    float etat = (surf - prevSurf[c]) / max(dt, 1e-4);
+    prevSurf[c] = surf;
+    // Exclude the wavemaker inlet (imposed surface) and the thin swash film (not a breaker).
+    bool inInlet = (waveBorder==3 && j<inletDepth) || (waveBorder==0 && j>=gridDepth-inletDepth)
+                || (waveBorder==2 && i<inletDepth) || (waveBorder==1 && i>=gridWidth-inletDepth);
+    float d = h[c];
+    if(inInlet || d < 0.6){ brk[c]=0.0; return; }
+    float cel  = sqrt(g * max(d, 0.6));
+    float flag = brk[c];
+    if(flag > 0.5){ if(etat < c2*cel) flag = 0.0; }   // cessation
+    else          { if(etat > c1*cel) flag = 1.0; }   // onset
+    brk[c] = flag;
+}

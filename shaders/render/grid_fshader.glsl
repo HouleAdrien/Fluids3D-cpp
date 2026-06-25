@@ -13,6 +13,7 @@ out vec4 fragColor;
 // Uniforms
 uniform vec3 light_position;
 uniform float maxHeight;
+uniform float waterBase;   // R4: still-water level -> wet-sand band just above the waterline
 
 uniform sampler2D gTextureHeight0;
 uniform sampler2D gTextureHeight1;
@@ -47,6 +48,15 @@ void main() {
 
     vec3 L = normalize(light_position - v_position); // Direction to the light
     float NL = max(dot(normalize(v_normal), L), 0.0); // Diffuse lighting factor
-    vec3 litColor = TexColor.rgb * NL;
+    vec3 litColor = TexColor.rgb * (0.28 + 0.72 * NL); // R4/R6: ambient floor -> beach never pure black
+
+    // R4: wet-sand band. Sand within ~2.5 m ABOVE the still-water line is "recently washed" -> darker
+    // and a touch glossier, so the beach doesn't read as a hard dry edge against the surf. Below the
+    // waterline is underwater (the water shader fades over it); we only tint the dry side.
+    float aboveWater = v_position.y - waterBase;
+    float wet = (1.0 - smoothstep(0.0, 2.5, aboveWater)) * step(0.0, aboveWater);
+    litColor *= mix(1.0, 0.72, wet);                          // darken when wet (gentle -> not near-black)
+    litColor += vec3(0.05) * wet * pow(NL, 8.0);             // faint wet sheen
+
     fragColor = vec4(litColor, 1);
 }

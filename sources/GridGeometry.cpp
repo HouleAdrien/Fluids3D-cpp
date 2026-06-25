@@ -2,7 +2,12 @@
 #include <QVector2D>
 #include <QVector3D>
 #include <QOpenGLVertexArrayObject>
+#include <QFile>
 #include <vector>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdint>
 
 
 GridGeometry::GridGeometry(int _gridWidth,int _gridDepth,TerrainType terrainType) : indexBuf(QOpenGLBuffer::IndexBuffer) {
@@ -10,55 +15,17 @@ GridGeometry::GridGeometry(int _gridWidth,int _gridDepth,TerrainType terrainType
 
     gridWidth = _gridWidth;
     gridDepth = _gridDepth;
+    metresPerCell = kDomainMetres / static_cast<float>(gridDepth);  // fixed physical domain
     switch (terrainType) {
-    case TerrainType::River:{
-        QImage image1(":/Images/river.jpeg");
-
-        if(image1.isNull()){
-            qWarning() << "No image found for gradient.";
-        }else{
-            setHeightMap(image1);
-        }
+    case TerrainType::BeachSynthetic:
+        // Procedural Dean profile — no PNG. getHeightAtPosition evaluates it analytically.
+        m_synthetic = true;
         break;
-          }
-    case TerrainType::Island:{
-        QImage image2(":/Images/island.png");
-
-        if(image2.isNull()){
-            qWarning() << "No image found for gradient.";
-        }else{
-            setHeightMap(image2);
-        }
-        break;
-          }
-    case TerrainType::Canal:{
-        QImage image3(":/Images/canaux.jpg");
-
-        if(image3.isNull()){
-            qWarning() << "No image found for gradient.";
-        }else{
-            setHeightMap(image3);
-        }
-        break;
-    }
-    case TerrainType::Beach:{
-        QImage image5(":/Images/beach_heightmap.png");
-
-        if(image5.isNull()){
-            qWarning() << "No image found for beach heightmap.";
-        }else{
-            setHeightMap(image5);
-        }
-        break;
-    }
-    case TerrainType::None:
-        QImage image4(":/Images/black.jpg");
-
-        if(image4.isNull()){
-            qWarning() << "No image found for gradient.";
-        }else{
-            setHeightMap(image4);
-        }
+    case TerrainType::BeachLitto3D:
+        // Real 1 m Litto3D bathymetry (Hérault). Falls back to the synthetic profile if the
+        // baked heightfield resource is missing.
+        loadLittoField();
+        if (!m_litto) m_synthetic = true;
         break;
     }
 
@@ -124,24 +91,91 @@ void GridGeometry::setTextureHeightMapsFromPaths(const QString& path0, const QSt
     setTextureHeightMaps(image0, image1, image2, image3);
 }
 
+// Synthetic Dean equilibrium beach: depth d(y) = A * y^(2/3) offshore of an interior
+// shoreline (concave-up so the inner surf is steeper than offshore -> it plunges), plus a
+// Gaussian sandbar where plunging concentrates, and a gently rising dry beach behind the
+// shoreline. Shore-normal axis = z; sea at z=0 (North -> deepest border -> wavemaker),
+// land toward high z. 1 cell = 1 m. ponytail: constants in-line; promote to FLUIDS_* if
+// scene tuning across rebuilds gets painful.
+float GridGeometry::syntheticHeight(float /*x*/, float z) const {
+    // Compact + steep, all in METRES (resolution-independent). The semi-Lagrangian SWE advection
+    // diffuses waves over distance, so the surf zone must sit CLOSE to the wavemaker (~80-120 m) or
+    // the swell decays before it can shoal. A prominent, steep-faced sandbar concentrates plunging.
+    const float A         = 0.38f;                  // Dean sediment scale (deeper -> taller breakers)
+    const float zShore    = 0.42f * kDomainMetres;  // shoreline near interior (~126 m from North)
+    const float landSlope = 0.10f;                  // dry beach rise behind the shoreline (m/m)
+    const float barDist   = 30.0f;                  // sandbar offshore distance (m from shore)
+    const float barAmp    = 2.2f;                   // bar height above the Dean bed (m) — steep face
+    const float barWidth  = 14.0f;                  // bar half-width (m)
+
+    const float zM = z * metresPerCell;             // cell index -> metres
+    const float y  = zShore - zM;                   // distance offshore (>0 seaward of shoreline), m
+    if (y <= 0.0f) {                                // dry beach
+        return kSynSeaLevel + landSlope * (-y);
+    }
+    float depth = A * std::pow(y, 2.0f / 3.0f);
+    depth -= barAmp * std::exp(-((y - barDist) * (y - barDist)) / (2.0f * barWidth * barWidth));
+    depth = std::max(0.0f, depth);                  // never above sea level offshore
+    return kSynSeaLevel - depth;
+}
+
+// Load the baked Litto3D heightfield (debug/litto_ingest.py output) from the qrc resource.
+// Format: int32 nx, int32 nz, float domainMetres, then nz*nx float32 ground (sim metres, row-major).
+void GridGeometry::loadLittoField() {
+    QFile f(":/Images/litto_scene.f32");
+    if (!f.open(QIODevice::ReadOnly)) { qWarning() << "Litto3D: resource missing, falling back to synthetic."; return; }
+    QByteArray hdr = f.read(12);
+    if (hdr.size() < 12) { qWarning() << "Litto3D: bad header."; return; }
+    const int32_t* hi = reinterpret_cast<const int32_t*>(hdr.constData());
+    m_littoNx = hi[0]; m_littoNz = hi[1];
+    const float domainMetres = *reinterpret_cast<const float*>(hdr.constData() + 8);
+    const qint64 n = qint64(m_littoNx) * m_littoNz;
+    QByteArray body = f.read(n * 4);
+    if (body.size() != n * 4 || n <= 0) { qWarning() << "Litto3D: bad body size."; m_littoNx = m_littoNz = 0; return; }
+    m_littoField.resize(static_cast<size_t>(n));
+    memcpy(m_littoField.data(), body.constData(), n * 4);
+    metresPerCell = domainMetres / static_cast<float>(gridDepth);   // fixed physical domain for this scene
+    m_litto = true;
+    qDebug() << "Litto3D loaded" << m_littoNx << "x" << m_littoNz << "domain" << domainMetres << "m, mpc" << metresPerCell;
+}
+
+// Bilinear sample of the Litto3D field. x,z are sim cell indices; map to the native raster.
+float GridGeometry::littoHeight(float x, float z) const {
+    const float fx = std::clamp(x / gridWidth, 0.0f, 1.0f) * (m_littoNx - 1);
+    const float fz = std::clamp(z / gridDepth, 0.0f, 1.0f) * (m_littoNz - 1);
+    const int x0 = std::clamp(int(std::floor(fx)), 0, m_littoNx - 1), x1 = std::min(x0 + 1, m_littoNx - 1);
+    const int z0 = std::clamp(int(std::floor(fz)), 0, m_littoNz - 1), z1 = std::min(z0 + 1, m_littoNz - 1);
+    const float tx = fx - x0, tz = fz - z0;
+    auto at = [&](int px, int pz){ return m_littoField[static_cast<size_t>(pz) * m_littoNx + px]; };
+    const float r0 = at(x0, z0) * (1 - tx) + at(x1, z0) * tx;
+    const float r1 = at(x0, z1) * (1 - tx) + at(x1, z1) * tx;
+    return r0 * (1 - tz) + r1 * tz;
+}
+
 float GridGeometry::getHeightAtPosition(float x, float z) {
+    if (m_litto)     return littoHeight(x, z);
+    if (m_synthetic) return syntheticHeight(x, z);
+
     // Ensure that x and z are within the bounds of the grid
     if (x < 0.0f || x >= gridWidth || z < 0.0f || z >= gridDepth) {
         return 0.0f; // Return a default height or an out-of-bounds value
     }
 
-    // Normalize x and z to the range [0, 1] for texture sampling
-    float texX = x / static_cast<float>(gridWidth);
-    float texZ = z / static_cast<float>(gridDepth);
-
-    QColor pixelColor = heightMapTexture.pixelColor(texX * heightMapTexture.width(), texZ * heightMapTexture.height());
-
-    // Convert the sampled color to a floating-point height value
-    float height = pixelColor.red();
-    height /=255;
-    height *= maxHeight;
-
-    return height;
+    // Bilinear sample of the heightmap's red channel. The map is 8-bit (256 levels) over
+    // maxHeight, so nearest sampling terraces the terrain into visible steps and makes the
+    // wet/dry coastline a staircase. Bilinear interpolates the 4 nearest texels -> smooth
+    // slope -> smooth shoreline. (Phase 1, docs/REALISM_PLAN.md)
+    const int   W = heightMapTexture.width(), H = heightMapTexture.height();
+    const float fx = x / static_cast<float>(gridWidth)  * W - 0.5f;
+    const float fz = z / static_cast<float>(gridDepth)  * H - 0.5f;
+    const int   x0 = std::clamp(int(std::floor(fx)), 0, W - 1), x1 = std::clamp(x0 + 1, 0, W - 1);
+    const int   z0 = std::clamp(int(std::floor(fz)), 0, H - 1), z1 = std::clamp(z0 + 1, 0, H - 1);
+    const float tx = std::clamp(fx - std::floor(fx), 0.0f, 1.0f);
+    const float tz = std::clamp(fz - std::floor(fz), 0.0f, 1.0f);
+    auto red = [&](int px, int pz){ return float(heightMapTexture.pixelColor(px, pz).red()); };
+    const float r0 = red(x0, z0) * (1.0f - tx) + red(x1, z0) * tx;
+    const float r1 = red(x0, z1) * (1.0f - tx) + red(x1, z1) * tx;
+    return (r0 * (1.0f - tz) + r1 * tz) / 255.0f * maxHeight;
 }
 
 QVector2D GridGeometry::getGradientAtPosition(float x, float z) {

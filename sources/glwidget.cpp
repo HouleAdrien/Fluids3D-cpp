@@ -12,6 +12,12 @@
 #include <QScreen>
 #include <QDir>
 
+// Rest sea level (sim units, 1 cell = 1 m). Both beach scenes use the synthetic profile's
+// still-water datum (GridGeometry::kSynSeaLevel); Phase 3 sets the Litto3D datum from real metres.
+static float seaLevelFor(TerrainType /*t*/, float /*maxHeight*/) {
+    return GridGeometry::kSynSeaLevel;
+}
+
 float skyboxVertices[] = {
     // Positions
     -250.0f,  250.0f, -250.0f,
@@ -131,7 +137,6 @@ void GLWidget::cleanup()
         waterFrameBuffers = nullptr;
     }
     delete swefluid;          swefluid = nullptr;
-    delete m_flip;            m_flip = nullptr;
     delete grid;              grid = nullptr;
     delete camera;            camera = nullptr;
 
@@ -218,23 +223,20 @@ void GLWidget::initializeGL()
 
     grid_program->release();
 
-    grid = new GridGeometry(300,300,TerrainType::Beach);   // wider domain, gentler slope — gives waves room to shoal
+    // Phase D: grid resolution is a knob (FLUIDS_GRID_RES, default 300). SSBO sizes, dispatch and the
+    // cellToVertex map all derive from the grid dims, so bumping it de-facets the morphed surface —
+    // but compute + CPU-roller cost rises ~N², so profile before raising the default.
+    currentTerrainType = m_cfg.sceneLitto ? TerrainType::BeachLitto3D : TerrainType::BeachSynthetic;
+    grid = new GridGeometry(m_cfg.gridRes, m_cfg.gridRes, currentTerrainType);
 
-    swefluid = new SWEFluid(grid,18,m_cfg);
+    swefluid = new SWEFluid(grid, seaLevelFor(currentTerrainType, grid->maxHeight), m_cfg);
     readTuning();    // seed m_tuning from the first object's defaults/env vars (without overwriting them)
 
-    // Mode B volumetric solver. initializeGL() may be called again on context recreation,
-    // so we always recreate cleanly. FLUIDS_BREAKMODE=1 forces Mode B (useful in capture mode).
-    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f, m_cfg);
-    m_flip->setSWE(swefluid);   // must be called BEFORE init(): seed fills up to the SWE water surface
-    m_flip->init();
-    m_flipSolo = !m_cfg.flipKeepOcean;
-    if (m_cfg.breakModeB) {
-        m_tuning.breakMode = 1;
-        swefluid->setBreakMode(BreakMode::TallCellFlip);
-    }
-
-    camera= new Camera({100,20,100});
+    // Phase 0 (docs/REALISM_PLAN.md): pull the live camera back for a roomier surf-zone view
+    // (was {100,20,100} — cramped), aimed at the grid centre. Kept a grazing height (not
+    // bird's-eye) so the terrain fills the frame instead of looking like a small patch.
+    camera = new Camera({float(grid->gridWidth) * 0.5f, 55, float(grid->gridDepth) + 60.0f});
+    camera->LookAt({float(grid->gridWidth) * 0.5f, float(swefluid->BaseWaterHeight), float(grid->gridDepth) * 0.5f});
     m_view =  camera->GetViewMatrix();
 
     initializeSkybox();
@@ -323,7 +325,6 @@ void main(){
         // that actually breaks (roller + spray + foam).
         if (m_cfg.capAmp)        SetWaveAmplitude(*m_cfg.capAmp);
         if (m_cfg.capBreakRatio) SetBreakRatio(*m_cfg.capBreakRatio);
-        if (m_cfg.capBreakMode)  SetBreakMode(*m_cfg.capBreakMode); // 0=roller A, 1=FLIP B
         swefluid->updateVertexBuffer();
         if (!m_captureTimer) {
             QDir().mkpath(m_captureDir);
@@ -351,18 +352,18 @@ void GLWidget::runCaptureStep() {
         for (int s = 0; s < steps; ++s) swefluid->ShallowWaterStep(dt);
         swefluid->updateDrawBufferGPU();
         swefluid->updateBreakingWaves(steps * dt);   // actual sim time elapsed (front tracking)
-        // Mode B: advance the volumetric solver in step with the capture.
-        if (m_tuning.breakMode == 1 && m_flip) {
-            swefluid->syncFieldFromGPU();   // fresh SWE field for the FLIP inflow
-            for (int s = 0; s < steps; ++s) m_flip->step(0.016f);
-        }
     };
 
-    // Seek (first frame): fast-forward to the first breaking wave to frame a break (FLUIDS_CAP_SEEK=1).
-    if (m_capSeek && m_captureShot == 0) {
-        int seek = 0;
-        while (!swefluid->hasRoller() && seek < 6000) { advance(m_capSteps); seek += m_capSteps; }
-        qDebug() << "[CAPTURE] seek: breaking wave after" << seek << "steps";
+    // First frame: optionally seek to the first breaker (FLUIDS_CAP_SEEK=1), then ALWAYS warm up
+    // by FLUIDS_CAP_WARMUP extra steps. Seek alone stops at the very first roller = a half-formed
+    // sea that looks unfinished; the warm-up lets the wavefield fully develop/break before shot 0.
+    if (m_captureShot == 0) {
+        if (m_capSeek) {
+            int seek = 0;
+            while (!swefluid->hasRoller() && seek < 6000) { advance(m_capSteps); seek += m_capSteps; }
+            qDebug() << "[CAPTURE] seek: breaking wave after" << seek << "steps";
+        }
+        if (m_cfg.capWarmup > 0) { advance(m_cfg.capWarmup); qDebug() << "[CAPTURE] warmup" << m_cfg.capWarmup << "steps"; }
     } else {
         advance(m_capSteps);
     }
@@ -372,13 +373,16 @@ void GLWidget::runCaptureStep() {
     // Camera: low, close orbit around the center (grazing view of the surf zone,
     // close enough to see the relief and roller). ~1 full revolution over the sequence.
     // Frame the break: aim at the roller centroid (otherwise we look at the grid center = flat water).
-    if (m_tuning.breakMode == 1 && m_flip) {        // Mode B: frame the FLIP slab (not the grid center)
-        QVector3D fc = m_flip->centroid(); center.setX(fc.x()); center.setZ(fc.z());
-    } else if (swefluid->hasRoller()) { QVector3D rc = swefluid->rollerCentroid(); center.setX(rc.x()); center.setZ(rc.z()); }
-    const float ang   = 6.2831853f * float(m_captureShot) / float(m_capShots);
+    if (swefluid->hasRoller()) { QVector3D rc = swefluid->rollerCentroid(); center.setX(rc.x()); center.setZ(rc.z()); }
+    else { makeCurrent(); QVector3D bc = swefluid->breakCentroid(); doneCurrent();              // flag-break: aim at the
+            center.setX(bc.x()); center.setZ(bc.z()); }                                          // break band (needs GL ctx)
+    // Orbit by default; if FLUIDS_CAP_ANGLE is set, LOCK the camera there so successive shots are a
+    // fixed side-on time-lapse (watch one spot break) instead of spiralling around the scene.
+    const float ang   = m_cfg.capAngle ? (*m_cfg.capAngle * 0.01745329f)
+                                        : 6.2831853f * float(m_captureShot) / float(m_capShots);
     // Adjustable framing (FLUIDS_CAP_RADIUS in cells, FLUIDS_CAP_HEIGHT above rest level) for
     // a close profile view of the surf zone (to judge roller curl).
-    const float radius= m_cfg.capRadius.value_or(0.46f * float(std::max(swefluid->gridWidth, swefluid->gridDepth)));
+    const float radius= m_cfg.capRadius.value_or(0.62f * float(std::max(swefluid->gridWidth, swefluid->gridDepth)));  // Phase 0: wider orbit, less cramped
     const float hgt   = float(swefluid->BaseWaterHeight) + m_cfg.capHeight.value_or(14.0f);
     camera->Position  = center + QVector3D(radius * std::cos(ang), hgt - center.y(), radius * std::sin(ang));
     camera->LookAt(center);
@@ -387,6 +391,10 @@ void GLWidget::runCaptureStep() {
                           .arg(m_captureDir)
                           .arg(m_captureShot, 2, 10, QLatin1Char('0'));
     grabFramebuffer().save(f);
+    // FLUIDS_DUMP_FIELD=1: also dump the raw field for offline cross-section analysis (apply the
+    // vshader morph in Python and watch real waves break in profile, no camera needed).
+    if (qEnvironmentVariable("FLUIDS_DUMP_FIELD") == "1")
+        swefluid->dumpField(QString("%1/field_%2.bin").arg(m_captureDir).arg(m_captureShot, 2, 10, QLatin1Char('0')));
     qDebug() << "[CAPTURE]" << f << "|" << swefluid->fieldStats()
              << "| roller" << (swefluid->hasRoller() ? "OUI" : "non")
              << "| spray" << swefluid->sprayCount();
@@ -500,15 +508,6 @@ void GLWidget::paintGL() {
     QSize viewportSize = this->size();
     glViewport(0, 0, viewportSize.width(), viewportSize.height());
     RenderScene(true, {0, -1, 0, 10000});
-
-    // Mode B: screen-space surface reconstruction of the volumetric solver, composited ON TOP of
-    // the scene. Device pixel ratio is accounted for (HiDPI) so the FBOs are the right size.
-    if (m_tuning.breakMode == 1 && m_flip && m_flip->ready()) {
-        const qreal dpr = devicePixelRatioF();
-        const int pw = int(viewportSize.width()  * dpr), ph = int(viewportSize.height() * dpr);
-        m_flip->render(m_projection, camera->GetViewMatrix(), camera->Position,
-                       cubemapTexture, defaultFramebufferObject(), pw, ph);
-    }
 }
 
 
@@ -520,12 +519,7 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     m_view = camera->GetViewMatrix();
 
-    // Mode B solo: planar water is NOT drawn (SWE still runs in the background, but the
-    // FLIP-slab/planar compositing is deferred) — the "Type de déferlement" combo acts as a
-    // toggle: A (planar + tube) / B (FLIP only). FLUIDS_FLIP_KEEPOCEAN=1 shows both.
-    const bool drawPlanar = !(m_tuning.breakMode == 1 && m_flipSolo);
-
-    if(withWater && drawPlanar){
+    if(withWater){
         m_program->bind();
 
         // Update the MVP (Model-View-Projection) matrix
@@ -542,6 +536,8 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
         m_program->setUniformValue(cameraposloc, camera->Position);
         m_program->setUniformValue("debugHeight", m_debugHeight ? 1 : 0);
         m_program->setUniformValue("waterBase", static_cast<float>(swefluid->BaseWaterHeight));
+        // Morph horizontal displacement is in metres; x,z are cell indices -> convert with 1/metresPerCell.
+        m_program->setUniformValue("cellsPerMetre", 1.0f / grid->metresPerCell);
         // Draw the fluid grid
         swefluid->drawGridGeometry(m_program);
 
@@ -566,6 +562,7 @@ void GLWidget::RenderScene(bool withWater,QVector4D clippingPlane){
     QMatrix3x3 grid_normal_matrix = m_model.normalMatrix();
     grid_program->setUniformValue(grid_normal_matrix_loc, grid_normal_matrix);
     grid_program->setUniformValue(grid_plane_loc,clippingPlane);
+    grid_program->setUniformValue("waterBase", static_cast<float>(swefluid->BaseWaterHeight)); // R4 wet-sand band
     // Draw the terrain grid
     grid->drawGridGeometry(grid_program);
 
@@ -710,12 +707,6 @@ void GLWidget::updateSimulation() {
     swefluid->updateDrawBufferGPU();
     // Build the breaking-wave roller from the fronts (once per frame, context is current).
     swefluid->updateBreakingWaves(m_swSubSteps * dt);   // actual sim time elapsed (front tracking)
-    // Mode B: step the volumetric solver (scripted wave, decoupled from SWE).
-    if (m_tuning.breakMode == 1 && m_flip) {
-        swefluid->syncFieldFromGPU();   // fresh SWE field for the FLIP inflow
-        const float dtF = 0.016f * simulationSpeed;
-        for (int i = 0; i < 2; ++i) m_flip->step(dtF);
-    }
     doneCurrent();
 
     time += getShaderDeltaTime();
@@ -726,7 +717,7 @@ void GLWidget::updateSimulation() {
 void GLWidget::resizeGL(int w, int h) {
     if (h == 0) h = 1; // Prevent division by zero
     m_projection.setToIdentity();
-    m_projection.perspective(m_currentFoV, float(w) / float(h), 0.01f, 10000.0f);
+    m_projection.perspective(m_currentFoV, float(w) / float(h), 1.0f, 1000000.0f);  // Phase 0: far plane far out (no distant clip even when flown out) + near 0.01->1.0 for depth precision
 }
 
 void GLWidget::setFoV(float fov)
@@ -738,7 +729,7 @@ void GLWidget::setFoV(float fov)
 void GLWidget::updateProjectionMatrix()
 {
     m_projection.setToIdentity();
-    m_projection.perspective(m_currentFoV, float(width()) / float(height()),   0.01f, 10000.0f);
+    m_projection.perspective(m_currentFoV, float(width()) / float(height()),   1.0f, 1000000.0f);  // Phase 0: matches resizeGL far/near
     update();
 }
 
@@ -871,12 +862,9 @@ void GLWidget::keyPressEvent(QKeyEvent *event) {
 void GLWidget::ChangeTerrain(int index){
     // Determine terrain type
     switch (index) {
-    case 0: currentTerrainType = TerrainType::River; break;
-    case 1: currentTerrainType = TerrainType::Island; break;
-    case 2: currentTerrainType = TerrainType::Canal; break;
-    case 3: currentTerrainType = TerrainType::None; break;
-    case 4: currentTerrainType = TerrainType::Beach; break;
-    default: currentTerrainType = TerrainType::Beach; break;
+    case 0: currentTerrainType = TerrainType::BeachSynthetic; break;
+    case 1: currentTerrainType = TerrainType::BeachLitto3D; break;
+    default: currentTerrainType = TerrainType::BeachSynthetic; break;
     }
 
     // Rebuild with the current parameters
@@ -919,7 +907,6 @@ void GLWidget::readTuning() {
     m_tuning.sheetLead   = swefluid->sheetLead();
     m_tuning.sheetLaunch = swefluid->sheetLaunch();
     m_tuning.sheetLife   = swefluid->sheetLife();
-    m_tuning.breakMode   = static_cast<int>(swefluid->breakMode());
 }
 
 // Push the current UI tuning into swefluid (after a RebuildMesh that recreated the object).
@@ -932,7 +919,6 @@ void GLWidget::applyTuning() {
     swefluid->setSheetLead(m_tuning.sheetLead);
     swefluid->setSheetLaunch(m_tuning.sheetLaunch);
     swefluid->setSheetLife(m_tuning.sheetLife);
-    swefluid->setBreakMode(static_cast<BreakMode>(m_tuning.breakMode));
 }
 
 void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSize) {
@@ -954,11 +940,9 @@ void GLWidget::RebuildMesh(int resolutionWidth, int resolutionDepth, int gridSiz
 
     // Note: GridGeometry takes RESOLUTION, not world size.
     grid = new GridGeometry(resolutionWidth, resolutionDepth, currentTerrainType);
-    swefluid = new SWEFluid(grid, 18, m_cfg);
+    swefluid = new SWEFluid(grid, seaLevelFor(currentTerrainType, grid->maxHeight), m_cfg);
     swefluid->SetCurrentEnabled(m_wavesEnabled);   // re-apply wavemaker state to the new object
     applyTuning();                                 // re-apply UI tuning (waves/roller)
-    delete m_flip; m_flip = new TallCellFlip(grid, 18.0f, m_cfg);  // Mode B follows the new grid
-    m_flip->setSWE(swefluid); m_flip->init();
     doneCurrent();
 
     // Force a repaint

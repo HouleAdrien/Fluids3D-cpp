@@ -9,6 +9,7 @@ out vec4 fragColor;
 in float f_adjacentheight;
 in float f_isWaveFront;   // U5/Phase3
 in vec2 f_velocity;
+in vec2 f_cellUV;         // R2: stable per-cell coord for foam UVs
 
 uniform vec3 light_position;
 
@@ -30,18 +31,6 @@ in vec3 toCameraVector;
 const float shineDamper = 60.0;   // highlight plus serre
 const float reflectivity = 0.38;  // glints moins crames (les rides multiplient deja les reflets)
 
-float simpleNoise(vec2 p) {
-    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
-}
-
-// Bruit de valeur lisse (value noise) -> ecume organique, sans rayures de grille.
-float vnoise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    float a=simpleNoise(i), b=simpleNoise(i+vec2(1,0)), c=simpleNoise(i+vec2(0,1)), d=simpleNoise(i+vec2(1,1));
-    vec2 u = f*f*(3.0-2.0*f);
-    return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
-}
-
 // Heatmap bleu->cyan->vert->jaune->rouge pour t in [0,1].
 vec3 heatmap(float t) {
     t = clamp(t, 0.0, 1.0);
@@ -52,7 +41,18 @@ vec3 heatmap(float t) {
 
 void main() {
     vec3 fromLightVector = normalize(light_position - v_position);
-    vec3 normal     = normalize(v_normal);
+    // R1: vshader morphs the surface (chop+jet barrel) but forwards the FLAT pre-morph normal ->
+    // the folded lip was lit as a flat plane (facets, wrong shading). Rebuild the geometric normal
+    // from the MORPHED world position via screen-space derivatives so shading follows the real tube;
+    // the ripple detail normal is re-added below. ponytail: dFdx face normal is faceted per-tri but
+    // acceptable at gridRes 600 — promote to a geometry shader only if the lip reads polygonal.
+    vec3 geoN = normalize(cross(dFdx(v_position), dFdy(v_position)));
+    if (geoN.y < 0.0) geoN = -geoN;                  // keep it pointing up
+    vec3 normal     = geoN;
+    // Steepness of the geometric (morphed) surface -> drives the facet-dissolving ripple boost below
+    // and the foam/SSS lip masks. The morph throws coarse rows forward; flat dFdx normals make those
+    // read as glass facets, so on steep faces we let micro-ripple dominate -> water chop, not shards.
+    float steepFace = smoothstep(0.20, 0.62, 1.0 - abs(dot(geoN, vec3(0.0, 1.0, 0.0))));
     vec3 viewVector = normalize(toCameraVector);
 
     // --- DEBUG : heatmap de la deviation de surface (amplitude des vagues, en m) ---
@@ -78,8 +78,11 @@ void main() {
     vec3 nm1 = texture(normalMap, ruv      + duv + vec2(t, 0.0)).rgb * 2.0 - 1.0;
     vec3 nm2 = texture(normalMap, ruv * 1.7 + duv + vec2(-t * 0.7, t * 0.5)).rgb * 2.0 - 1.0;
     vec3 tn  = normalize(nm1 + nm2);                 // tangent-space (z = haut monde)
-    // incline la normale geometrique par la pente des rides (composantes x,z du tangent)
-    vec3 N = normalize(normal + vec3(tn.x, 0.0, tn.y) * rippleStrength);
+    // incline la normale geometrique par la pente des rides (composantes x,z du tangent).
+    // R1 facet fix: on steep/breaking faces the ripple is boosted so it DOMINATES the per-triangle
+    // dFdx normal -> the coarse morph facets dissolve into water chop instead of glass shards.
+    float rip = rippleStrength * (1.0 + 3.0 * steepFace);
+    vec3 N = normalize(normal + vec3(tn.x, 0.0, tn.y) * rip);
 
     // Distorsion des coords projetees : dudv (micro) + pente des rides (macro).
     vec2 distortion = duv + N.xz * 0.012;
@@ -94,43 +97,34 @@ void main() {
     // --- Fresnel de Schlick (F0 eau ~ 0.02) : reflet aux angles rasants, transparence de face.
     // Sur la normale RIDEE -> le Fresnel scintille avec les rides au lieu d'etre uniforme.
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(viewVector, N), 0.0), 5.0);
+    fresnel = min(fresnel, 0.72);   // R6: cap abaisse -> moins laiteux, garde la couleur d'eau en rasant
 
-    // --- Couleur par profondeur : eau mince = turquoise, profonde = bleu marine ---
-    // Rampe plus serree (/12) + bleu profond plus sombre -> vrai contraste cote<->large.
-    float depthFactor = clamp(f_waterHeight / 12.0, 0.0, 1.0);
-    vec3 shallowWaterColor = vec3(0.16, 0.58, 0.66);
-    vec3 deepWaterColor    = vec3(0.01, 0.09, 0.22);
-    vec3 waterTint = mix(shallowWaterColor, deepWaterColor, depthFactor);
+    // --- Depth-based colour with EXPONENTIAL absorption (Beer-Lambert-ish). Research: amateur water
+    // looks MILKY because the depth tint is weak/linear, so a pale shallow colour washes everything.
+    // Exp falloff -> even 2-3 m reads "deep" -> rich saturated teal at depth, clear turquoise shallow,
+    // giving the deep-blue -> bright-foam tonal range. (Halisavakis / gameidea / roystan.)
+    float depth01 = 1.0 - exp(-f_waterHeight * 0.4);   // ~.33@1m .55@2m .70@3m .86@5m
+    vec3 shallowWaterColor = vec3(0.22, 0.76, 0.74);   // clear turquoise (haut-fond)
+    vec3 deepWaterColor    = vec3(0.06, 0.34, 0.48);   // pleasing ocean blue (rich, not black)
+    vec3 waterTint = mix(shallowWaterColor, deepWaterColor, depth01);
 
     // --- Specular soleil sur la normale RIDEE -> scintillement (glitter) au lieu d'un seul spot ---
     vec3 reflectedLight = reflect(-fromLightVector, N);
-    float specular = pow(max(dot(reflectedLight, viewVector), 0.0), shineDamper);
-    vec3 specularHighlights = vec3(1.5, 1.5, 1.2) * specular * reflectivity;
+    float rdv      = max(dot(reflectedLight, viewVector), 0.0);
+    float specular = pow(rdv, shineDamper);
+    float sunGlint = pow(rdv, 220.0);                        // lobe etroit -> scintillement vif du soleil
+    vec3 specularHighlights = (vec3(1.5, 1.5, 1.2) * specular
+                             + vec3(2.4, 2.2, 1.7) * sunGlint) * reflectivity;
 
-    // --- Ecume : seulement les faces vraiment raides (cretes) et l'eau tres mince (trait de
-    // cote). UV en espace MONDE (xz) -> pas de rayures liees a la hauteur. Motif brise par du
-    // bruit pour eviter la grille reguliere de foamPattern.
-    vec2  foamUV    = v_position.xz * 0.15;
-    float slope     = 1.0 - abs(dot(normal, vec3(0.0, 1.0, 0.0)));
-    float crestFoam = smoothstep(0.30, 0.65, slope);              // crete : pente franche
-    float shoreFoam = 1.0 - smoothstep(0.1, 1.2, f_waterHeight);  // rivage : eau tres mince
-    // Motif d'ecume en value-noise (anime), multi-echelle -> pas de rayures diagonales.
-    float pat  = 0.55*vnoise(foamUV*3.0 + time*0.30) + 0.45*vnoise(foamUV*7.0 - time*0.20);
-    float foam = clamp(max(crestFoam, shoreFoam) * smoothstep(0.35, 0.85, pat), 0.0, 1.0);
+    // === Composition === (foam removed — viewing the bare wave SHAPE)
+    // Tint only the refracted (under-water) term so the reflection stays crisp; absorption rises fast
+    // with depth (exp ramp) -> shallow see-through, deep richly tinted.
+    float tintAmount = mix(0.28, 0.82, depth01);
+    refractColor.rgb = mix(refractColor.rgb, waterTint, tintAmount);
+    fragColor = mix(refractColor, reflectColor, fresnel);   // Fresnel: reflection vs transparency
+    fragColor.rgb += specularHighlights;                    // sun glint (glitters with the ripples)
 
-    // === Composition ===
-    // Teinte SEULEMENT le terme refracte (sous l'eau) -> le reflet reste net (plus de voile laiteux),
-    // l'eau garde sa couleur en transparence. Plus de contraste qu'un mix global a plat.
-    refractColor.rgb = mix(refractColor.rgb, waterTint, 0.6);
-    fragColor = mix(refractColor, reflectColor, fresnel);   // Fresnel pilote reflet vs transparence
-    fragColor.rgb += specularHighlights;                    // brillance soleil (scintille avec les rides)
-    // Layer 2 : f_isWaveFront porte maintenant l'ECUME ADVECTEE [0,1] (trainees derriere les
-    // deferlements + bande au rivage). Texturee par le meme value-noise -> pas un aplat blanc.
-    float fieldFoam = clamp(f_isWaveFront, 0.0, 1.0) * smoothstep(0.20, 0.80, pat);
-    float totalFoam = clamp(max(foam, fieldFoam), 0.0, 1.0);
-    vec3  foamColor = vec3(0.92, 0.96, 1.0);                 // blanc legerement bleute
-    fragColor.rgb = mix(fragColor.rgb, foamColor, totalFoam);
-
-    // L'ecume dense est opaque (cache le fond) ; l'eau claire reste translucide.
-    fragColor.a = mix(0.9, 1.0, totalFoam);
+    // Soft shoreline: very thin water fades to transparent so the terrain shows through (no cell step).
+    float shoreAlpha = smoothstep(0.0, 1.5, f_waterHeight);
+    fragColor.a = shoreAlpha;
 }

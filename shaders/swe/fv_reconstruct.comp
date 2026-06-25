@@ -1,0 +1,49 @@
+#version 430
+// Phase 1 (FV rewrite): piecewise-linear reconstruction for the Kurganov-Petrova 2007
+// central-upwind scheme. Per cell, compute minmod-limited slopes of the conserved variables
+//   w = h + B   (free surface, well-balanced variable)
+//   hu, hv      (discharge)
+// in x and y. The slopes feed fv_update.comp, which builds interface states + central-upwind
+// fluxes. minmod (theta in [1,2]) keeps the reconstruction TVD -> no Gibbs ringing at the bore
+// front (the old colocated central differences rang there = the heatmap "green chevrons").
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly  buffer Height   { float h[];      };
+layout(std430, binding=1) readonly  buffer Velocity { vec2  vel[];    };
+layout(std430, binding=2) readonly  buffer Ground   { float ground[]; };
+layout(std430, binding=3) writeonly buffer Slope    { float slope[];  }; // 6 floats/cell
+uniform int gridWidth, gridDepth;
+const float THETA = 1.3;   // minmod steepness (1 = most diffusive/robust, 2 = sharpest)
+
+int idx(int x,int z){ return z*gridWidth+x; }
+// conserved vars at a cell
+vec3 cons(int c){ float hh=h[c]; return vec3(hh+ground[c], hh*vel[c].x, hh*vel[c].y); }
+
+float minmod3(float a,float b,float c){
+    if(a>0.0 && b>0.0 && c>0.0) return min(min(a,b),c);
+    if(a<0.0 && b<0.0 && c<0.0) return max(max(a,b),c);
+    return 0.0;
+}
+vec3 slopeLim(vec3 qm, vec3 q0, vec3 qp){   // slope ACROSS the cell (per dx)
+    vec3 s;
+    s.x = minmod3(THETA*(q0.x-qm.x), 0.5*(qp.x-qm.x), THETA*(qp.x-q0.x));
+    s.y = minmod3(THETA*(q0.y-qm.y), 0.5*(qp.y-qm.y), THETA*(qp.y-q0.y));
+    s.z = minmod3(THETA*(q0.z-qm.z), 0.5*(qp.z-qm.z), THETA*(qp.z-q0.z));
+    return s;
+}
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    int b=c*6;
+    // Border cells -> flat (first-order) so the interior update has valid neighbour slopes.
+    if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1){
+        slope[b]=0.0; slope[b+1]=0.0; slope[b+2]=0.0;
+        slope[b+3]=0.0; slope[b+4]=0.0; slope[b+5]=0.0;
+        return;
+    }
+    vec3 q0=cons(c);
+    vec3 sx=slopeLim(cons(idx(i-1,j)), q0, cons(idx(i+1,j)));
+    vec3 sy=slopeLim(cons(idx(i,j-1)), q0, cons(idx(i,j+1)));
+    slope[b]=sx.x; slope[b+1]=sx.y; slope[b+2]=sx.z;
+    slope[b+3]=sy.x; slope[b+4]=sy.y; slope[b+5]=sy.z;
+}

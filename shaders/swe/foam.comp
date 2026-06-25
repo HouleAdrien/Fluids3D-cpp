@@ -10,14 +10,32 @@ layout(std430, binding=1) readonly  buffer Velocity { vec2  vel[];    };
 layout(std430, binding=2) readonly  buffer Ground   { float ground[]; };
 layout(std430, binding=3) readonly  buffer FoamPrev { float fPrev[];  };
 layout(std430, binding=4) writeonly buffer FoamNew  { float fNew[];   };
+layout(std430, binding=5) readonly  buffer Break    { float brk[];    }; // Phase 1 : flag Kennedy (hysteresis)
 uniform int gridWidth, gridDepth;
 uniform float dt, base, breakDepthRatio;
+uniform float dx;   // cell spacing (m): advection semi-lagrangienne en CELLULES via /dx
+uniform float breakFroude; // seuil Froude (voir breakOvershoot) — critere partage Phase A
 uniform float genBreak;   // taux de generation au deferlement (1/s)
 uniform float genShore;   // taux de generation au rivage (1/s)
 uniform float decay;      // taux de disparition (1/s)
+uniform int   waveBorder; // bord du batteur -> exclu (pas d'ecume de deferlement sur le batteur)
+uniform int   inletDepth; // epaisseur de la bande du batteur
 
 int idx(int x,int z){ return z*gridWidth+x; }
 float fluidAt(int x,int z){ int c=idx(x,z); return h[c]+ground[c]; }
+
+// === CRITERE DE DEFERLEMENT PARTAGE (garder IDENTIQUE dans scatter/foam/break_dissipate + detectFrontCPU) ===
+// Froude cinematique OU gamma=H/d (McCowan), sur la profondeur INSTANTANEE d=h. Retourne le
+// depassement max(froude/fr, gamma/ga) sur la face avant qui avance (gradH.u<0), 0 sinon. >1 => deferle.
+float breakOvershoot(float d, float waveH, vec2 u, vec2 gradH, float frThresh, float gaThresh){
+    if(waveH <= 0.0) return 0.0;
+    if(d < 0.6) return 0.0;            // film de ressac trop mince -> pas un brisant (evite de manger le rivage)
+    if(dot(gradH, u) >= 0.0) return 0.0;
+    float dd = max(d, 0.6);           // plancher -> froude n'explose pas en eau peu profonde
+    float froude = length(u) / sqrt(9.81*dd);
+    float gamma  = waveH / dd;
+    return max(froude/max(frThresh,1e-3), gamma/max(gaThresh,1e-3));
+}
 float interpF(float x,float z){
     int x0=clamp(int(floor(x)),0,gridWidth-1), x1=clamp(x0+1,0,gridWidth-1);
     int z0=clamp(int(floor(z)),0,gridDepth-1), z1=clamp(z0+1,0,gridDepth-1);
@@ -34,7 +52,7 @@ void main(){
     // 1) advection semi-lagrangienne de l'ecume existante (memes unites que advect.comp)
     float foam;
     if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1) foam=fPrev[c];
-    else foam=interpF(float(i)-dt*vel[c].x, float(j)-dt*vel[c].y);
+    else foam=interpF(float(i)-dt*vel[c].x/dx, float(j)-dt*vel[c].y/dx);
 
     // 2) decroissance temporelle
     foam *= max(0.0, 1.0 - decay*dt);
@@ -45,12 +63,17 @@ void main(){
     float waveH= fluid-base;            // surface au-dessus du repos
     float stillDepth = base-ground[c];  // profondeur au repos
     float speed = length(vel[c]);
+    // Phase B : exclut la bande du batteur (sinon de l'ecume "deferle" sur le batteur au demarrage).
+    bool inInlet = (waveBorder==3 && j<inletDepth) || (waveBorder==0 && j>=gridDepth-inletDepth)
+                || (waveBorder==2 && i<inletDepth) || (waveBorder==1 && i>=gridWidth-inletDepth);
     if(i>=1 && i<gridWidth-1 && j>=1 && j<gridDepth-1 && wh>0.02){
-        // deferlement : front qui avance en eau peu profonde (depth-limited)
+        // deferlement : critere partage (Froude || gamma sur d=h), hors batteur
         vec2 gradH = vec2((fluidAt(i+1,j)-fluidAt(i-1,j))*0.5,
                           (fluidAt(i,j+1)-fluidAt(i,j-1))*0.5);
-        bool advancing = dot(gradH, vel[c]) < 0.0;
-        if(waveH>0.0 && advancing && stillDepth < breakDepthRatio*waveH)
+        // Phase 1 : genere de l'ecume tant que le flag Kennedy persiste (primaire) OU sur le critere
+        // gamma/Froude instantane (secondaire) -> trainee d'ecume continue derriere le brisant.
+        if(!inInlet && (brk[c] > 0.5 ||
+                        breakOvershoot(wh, waveH, vel[c], gradH, breakFroude, breakDepthRatio) > 1.0))
             foam += genBreak*dt;
         // rivage : eau mince et agitee (lavage/ressac) -> bande d'ecume sur le trait de cote
         if(stillDepth>0.0 && stillDepth<1.5 && speed>0.5)

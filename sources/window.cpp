@@ -59,8 +59,8 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
 
     sceneLayout->addWidget(new QLabel(tr("Type de terrain")));
     dropdown1 = new QComboBox;
-    dropdown1->addItems(QStringList{"Rivière", "Îles", "Canaux", "Pas de terrain", "Plage"});
-    dropdown1->setCurrentIndex(4);  // Beach by default (GEBCO beach scene)
+    dropdown1->addItems(QStringList{"Plage synthétique", "Plage Litto3D"});
+    dropdown1->setCurrentIndex(0);  // synthetic Dean beach by default
     sceneLayout->addWidget(dropdown1);
     connect(dropdown1, SIGNAL(currentIndexChanged(int)), this, SLOT(onFirstDropdownChanged(int)));
 
@@ -87,7 +87,7 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     currentLayout->addSpacing(6);
     addSlider(currentLayout, tr("Amplitude"), tr(" m"), 0.5f, 8.0f, 3.5f, 10.f, 1,
               [this](float v){ glWidget->SetWaveAmplitude(v); });
-    addSlider(currentLayout, tr("Fréquence"), tr(" rad/s"), 0.2f, 2.0f, 0.8f, 100.f, 2,
+    addSlider(currentLayout, tr("Fréquence"), tr(" rad/s"), 0.2f, 2.0f, 0.6f, 100.f, 2,
               [this](float v){ glWidget->SetWaveFrequency(v); });
     addSlider(currentLayout, tr("Longueur de crête"), tr(" cell (0=mur)"), 0.f, 120.f, 45.f, 1.f, 0,
               [this](float v){ glWidget->SetCrestLambda(v); });
@@ -100,7 +100,8 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
     QGroupBox *breakGroup = new QGroupBox(tr("Déferlement"));
     QVBoxLayout *breakLayout = new QVBoxLayout(breakGroup);
     breakLayout->setSpacing(6);
-    addSlider(breakLayout, tr("Seuil"), QString(), 1.0f, 5.0f, 2.5f, 10.f, 1,
+    // Phase A: "Seuil" now drives the gamma=H/d breaker threshold (McCowan ~0.78), not the old depth ratio.
+    addSlider(breakLayout, tr("Seuil γ=H/d"), QString(), 0.3f, 1.5f, 0.78f, 100.f, 2,
               [this](float v){ glWidget->SetBreakRatio(v); });
     dropdownLayout->addWidget(breakGroup);
 
@@ -116,13 +117,6 @@ Window::Window(MainWindow *mw) : mainWindow(mw), currentEnabled(false) {
               [this](float v){ glWidget->SetSheetLaunch(v); });
     addSlider(rollerLayout, tr("Durée"), tr(" s"), 0.1f, 2.0f, 1.20f, 100.f, 2,
               [this](float v){ glWidget->SetSheetLife(v); });
-    // Toggle between breaking-wave representations (Mode A: parametric tube / Mode B: volumetric)
-    rollerLayout->addWidget(new QLabel(tr("Type de déferlement")));
-    QComboBox *breakModeCombo = new QComboBox;
-    breakModeCombo->addItems(QStringList{tr("Tube paramétrique"), tr("Volumétrique")});
-    rollerLayout->addWidget(breakModeCombo);
-    connect(breakModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, [this](int i){ glWidget->SetBreakMode(i); });
     dropdownLayout->addWidget(rollerGroup);
 
     // ============================================================

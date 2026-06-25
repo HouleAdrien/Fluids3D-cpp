@@ -1,0 +1,139 @@
+#version 430
+// Phase 1 (FV rewrite): Kurganov-Petrova 2007 central-upwind, well-balanced update.
+// Reads conserved (w=h+B, hu, hv) + reconstruction slopes; builds one-sided interface states on
+// the 4 faces, central-upwind fluxes, well-balanced bed-slope source; forward-Euler integrates.
+// Writes back the SAME (h, vel) layout the rest of the pipeline consumes -> break_flag/foam/
+// scatter/wavemaker/sponge stay unchanged. Replaces advect+maccormack+update_height+update_velocities.
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430, binding=0) readonly  buffer Hsrc   { float hSrc[];   };
+layout(std430, binding=1) readonly  buffer Vsrc   { vec2  vSrc[];   };
+layout(std430, binding=2) readonly  buffer Ground { float ground[]; };
+layout(std430, binding=3) readonly  buffer Slope  { float slope[];  };
+layout(std430, binding=4) writeonly buffer Hdst   { float hDst[];   };
+layout(std430, binding=5) writeonly buffer Vdst   { vec2  vDst[];   };
+uniform int gridWidth, gridDepth;
+uniform float dt, dx;
+uniform float g;          // |gravity| (positive)
+uniform float friction;   // quadratic bed drag Cf (implicit) -> drains stacked shore velocity
+uniform float velClamp;   // safety: |u| <= velClamp*sqrt(g*h) (FV is stable; this only catches pathologies)
+const float DRY = 1e-3;   // dry-cell depth threshold (m)
+
+int idx(int x,int z){ return z*gridWidth+x; }
+vec3 cons(int c){ float hh=hSrc[c]; return vec3(hh+ground[c], hh*vSrc[c].x, hh*vSrc[c].y); }
+void getSlopes(int c, out vec3 sx, out vec3 sy){
+    int b=c*6; sx=vec3(slope[b],slope[b+1],slope[b+2]); sy=vec3(slope[b+3],slope[b+4],slope[b+5]);
+}
+// Kurganov desingularization of velocity from (h, q): smooth, ->0 as h->0.
+float desing(float hh, float q){
+    float h4=hh*hh*hh*hh; float e4=DRY*DRY*DRY*DRY;
+    return 1.41421356*hh*q / sqrt(h4 + max(h4, e4));
+}
+
+// Central-upwind flux of a single conserved component across a face.
+// FL,FR = physical fluxes of the component; uL,uR = conserved component; aP>=0>=aM = wave speeds.
+float cuFlux(float FL,float FR,float uL,float uR,float aP,float aM){
+    float d=aP-aM;
+    if(d < 1e-6) return 0.5*(FL+FR);
+    return (aP*FL - aM*FR + aP*aM*(uR-uL))/d;
+}
+
+void main(){
+    int i=int(gl_GlobalInvocationID.x), j=int(gl_GlobalInvocationID.y);
+    if(i>=gridWidth||j>=gridDepth) return;
+    int c=idx(i,j);
+    // Border band: passthrough (wavemaker / sponge own the borders).
+    if(i<1||i>=gridWidth-1||j<1||j>=gridDepth-1){ hDst[c]=hSrc[c]; vDst[c]=vSrc[c]; return; }
+
+    float Bc=ground[c];
+    vec3 q0=cons(c); vec3 sx0,sy0; getSlopes(c,sx0,sy0);
+
+    // neighbour conserved + slopes + bed
+    int cE=idx(i+1,j),cW=idx(i-1,j),cN=idx(i,j+1),cS=idx(i,j-1);
+    vec3 qE=cons(cE),qW=cons(cW),qN=cons(cN),qS=cons(cS);
+    vec3 sxE,syE,sxW,syW,sxN,syN,sxS,syS;
+    getSlopes(cE,sxE,syE); getSlopes(cW,sxW,syW); getSlopes(cN,sxN,syN); getSlopes(cS,sxS,syS);
+    float Be=0.5*(Bc+ground[cE]), Bw=0.5*(Bc+ground[cW]);
+    float Bn=0.5*(Bc+ground[cN]), Bs=0.5*(Bc+ground[cS]);
+
+    // --- accumulate net flux (mass, momx, momy) ---
+    vec3 net=vec3(0.0);
+
+    // East face: left = cell c reconstructed east, right = cell E reconstructed west, bed=Be
+    {
+        vec3 L=q0+0.5*sx0, R=qE-0.5*sxE;
+        float hL=max(L.x-Be,0.0), hR=max(R.x-Be,0.0);
+        float huL=(hL>0.0)?L.y:0.0, hvL=(hL>0.0)?L.z:0.0;
+        float huR=(hR>0.0)?R.y:0.0, hvR=(hR>0.0)?R.z:0.0;
+        float uL=desing(hL,huL), uR=desing(hR,huR);
+        float vL=desing(hL,hvL), vR=desing(hR,hvR);
+        float aP=max(max(uL+sqrt(g*hL),uR+sqrt(g*hR)),0.0);
+        float aM=min(min(uL-sqrt(g*hL),uR-sqrt(g*hR)),0.0);
+        float Fm =cuFlux(huL,                 huR,                 hL,   hR,   aP,aM);
+        float Fmx=cuFlux(huL*uL+0.5*g*hL*hL,  huR*uR+0.5*g*hR*hR,  huL,  huR,  aP,aM);
+        float Fmy=cuFlux(huL*vL,              huR*vR,              hvL,  hvR,  aP,aM);
+        net += vec3(Fm,Fmx,Fmy);   // +F_east
+    }
+    // West face: left = cell W reconstructed east, right = cell c reconstructed west, bed=Bw
+    {
+        vec3 L=qW+0.5*sxW, R=q0-0.5*sx0;
+        float hL=max(L.x-Bw,0.0), hR=max(R.x-Bw,0.0);
+        float huL=(hL>0.0)?L.y:0.0, hvL=(hL>0.0)?L.z:0.0;
+        float huR=(hR>0.0)?R.y:0.0, hvR=(hR>0.0)?R.z:0.0;
+        float uL=desing(hL,huL), uR=desing(hR,huR);
+        float vL=desing(hL,hvL), vR=desing(hR,hvR);
+        float aP=max(max(uL+sqrt(g*hL),uR+sqrt(g*hR)),0.0);
+        float aM=min(min(uL-sqrt(g*hL),uR-sqrt(g*hR)),0.0);
+        float Fm =cuFlux(huL,                 huR,                 hL,   hR,   aP,aM);
+        float Fmx=cuFlux(huL*uL+0.5*g*hL*hL,  huR*uR+0.5*g*hR*hR,  huL,  huR,  aP,aM);
+        float Fmy=cuFlux(huL*vL,              huR*vR,              hvL,  hvR,  aP,aM);
+        net -= vec3(Fm,Fmx,Fmy);   // -F_west
+    }
+    // North face (y): normal discharge = hv; pressure goes in the y-momentum component.
+    {
+        vec3 L=q0+0.5*sy0, R=qN-0.5*syN;
+        float hL=max(L.x-Bn,0.0), hR=max(R.x-Bn,0.0);
+        float huL=(hL>0.0)?L.y:0.0, hvL=(hL>0.0)?L.z:0.0;
+        float huR=(hR>0.0)?R.y:0.0, hvR=(hR>0.0)?R.z:0.0;
+        float uL=desing(hL,huL), uR=desing(hR,huR);
+        float vL=desing(hL,hvL), vR=desing(hR,hvR);
+        float aP=max(max(vL+sqrt(g*hL),vR+sqrt(g*hR)),0.0);
+        float aM=min(min(vL-sqrt(g*hL),vR-sqrt(g*hR)),0.0);
+        float Fm =cuFlux(hvL,                 hvR,                 hL,   hR,   aP,aM);
+        float Fmx=cuFlux(hvL*uL,              hvR*uR,              huL,  huR,  aP,aM);
+        float Fmy=cuFlux(hvL*vL+0.5*g*hL*hL,  hvR*vR+0.5*g*hR*hR,  hvL,  hvR,  aP,aM);
+        net += vec3(Fm,Fmx,Fmy);
+    }
+    // South face (y)
+    {
+        vec3 L=qS+0.5*syS, R=q0-0.5*sy0;
+        float hL=max(L.x-Bs,0.0), hR=max(R.x-Bs,0.0);
+        float huL=(hL>0.0)?L.y:0.0, hvL=(hL>0.0)?L.z:0.0;
+        float huR=(hR>0.0)?R.y:0.0, hvR=(hR>0.0)?R.z:0.0;
+        float uL=desing(hL,huL), uR=desing(hR,huR);
+        float vL=desing(hL,hvL), vR=desing(hR,hvR);
+        float aP=max(max(vL+sqrt(g*hL),vR+sqrt(g*hR)),0.0);
+        float aM=min(min(vL-sqrt(g*hL),vR-sqrt(g*hR)),0.0);
+        float Fm =cuFlux(hvL,                 hvR,                 hL,   hR,   aP,aM);
+        float Fmx=cuFlux(hvL*uL,              hvR*uR,              huL,  huR,  aP,aM);
+        float Fmy=cuFlux(hvL*vL+0.5*g*hL*hL,  hvR*vR+0.5*g*hR*hR,  hvL,  hvR,  aP,aM);
+        net -= vec3(Fm,Fmx,Fmy);
+    }
+
+    // Well-balanced bed-slope source (cancels the pressure flux difference at lake-at-rest).
+    float hAvgX=q0.x-0.5*(Be+Bw), hAvgY=q0.x-0.5*(Bn+Bs);
+    float Sx=-g*max(hAvgX,0.0)*(Be-Bw)/dx;
+    float Sy=-g*max(hAvgY,0.0)*(Bn-Bs)/dx;
+
+    vec3 qn=q0 + dt*( -net/dx + vec3(0.0,Sx,Sy) );
+
+    // back to (h, vel)
+    float hn=qn.x-Bc;
+    if(hn<=DRY){ hDst[c]=0.0; vDst[c]=vec2(0.0); return; }   // dry
+    float un=desing(hn,qn.y), vn=desing(hn,qn.z);
+    // quadratic bed friction, implicit (unconditionally stable) -> strong in shallow water
+    if(friction>0.0){ float f=1.0/(1.0+friction*length(vec2(un,vn))*dt/max(hn,DRY)); un*=f; vn*=f; }
+    // safety clamp (should rarely bite with a stable FV scheme)
+    float vmax=velClamp*sqrt(g*max(hn,DRY)); float sp=length(vec2(un,vn));
+    if(sp>vmax){ un*=vmax/sp; vn*=vmax/sp; }
+    hDst[c]=hn; vDst[c]=vec2(un,vn);
+}

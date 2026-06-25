@@ -18,19 +18,26 @@ float foamNoise(vec2 p){
 }
 
 void main() {
-    // Mousse : motif bruite multi-echelle, grumeleux. v_arc=0 a la crete (nappe d'eau fine),
-    // v_arc=1 au lip/bord d'attaque -> la mousse se CONCENTRE au lip (le break ecume devant).
-    float n = 0.6*foamNoise(v_uv*16.0) + 0.4*foamNoise(v_uv*44.0);
-    float lip  = smoothstep(0.25, 0.95, v_arc);       // poids mousse le long de la nappe
-    float foam = smoothstep(0.30, 0.80, n) * lip;
+    // Mousse grumeleuse multi-echelle. Couvre TOUTE la nappe (pas seulement le lip) -> lecture
+    // d'eau blanche brassee, pas d'un ruban de verre. v_arc=0 crete .. v_arc=1 lip.
+    float n = 0.5*foamNoise(v_uv*14.0) + 0.32*foamNoise(v_uv*38.0) + 0.18*foamNoise(v_uv*92.0);
+    float lip  = smoothstep(0.05, 0.85, v_arc);
+    float foam = clamp((0.55 + 0.45*lip) * (0.55 + 0.6*n), 0.0, 1.0);
 
-    // Whitewater : blanc lumineux. Vers la crete (lip~0) la nappe est une fine pellicule d'eau
-    // bleutee translucide ; vers le lip elle devient mousse blanche opaque.
-    vec3 water = vec3(0.70, 0.82, 0.92);
-    vec3 col   = mix(water, vec3(1.0), foam);
+    // Eclairage diffus doux : donne du VOLUME a la mousse (sinon aplat blanc / facettes nues).
+    vec3  N    = normalize(v_normal);
+    vec3  L    = normalize(light_position);
+    float diff = 0.72 + 0.28 * max(dot(N, L), 0.0);
 
-    // Opacite : faible a la crete (eau fine), forte au lip (mousse) -> lecture de rouleau.
-    float alpha = clamp(0.35 + 0.65*lip, 0.0, 1.0) * (0.70 + 0.30*foam);
-    if (alpha < 0.10) discard;             // bords effiloches
+    // Whitewater : blanc casse partout, legere teinte eau dans les creux de bruit.
+    vec3 foamCol  = vec3(0.97, 0.98, 1.00);
+    vec3 waterCol = vec3(0.66, 0.80, 0.90);
+    vec3 col = mix(waterCol, foamCol, smoothstep(0.15, 0.7, foam)) * diff;
+
+    // OPAQUE : la mousse cache la geometrie facettee derriere (fini l'effet cellophane / verre
+    // brise translucide ou l'on voyait les triangles et la double-paroi). Bord de crete a peine
+    // plus leger pour ne pas trancher net dans l'eau SWE.
+    float alpha = clamp(0.86 + 0.14*lip, 0.0, 1.0);
+    if (v_arc < 0.03 && n < 0.25) discard;   // fines volutes au tout bord de crete seulement
     fragColor = vec4(col, alpha);
 }
